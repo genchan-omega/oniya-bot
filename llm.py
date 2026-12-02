@@ -306,12 +306,15 @@ class DeepSeek:
             log.warning("検索結果にない参考リンクを %d 件取り除きました", removed)
         return text.strip() or "(空の応答)"
 
-    async def should_reply(self, conversation: list[LoggedMessage]) -> tuple[bool, bool]:
-        """メンションされていない最後の発言に返事をすべきかを判定する。(reply, end) を返す。"""
+    async def should_reply(self, conversation: list[LoggedMessage], *, proactive: bool = False) -> tuple[bool, bool]:
+        """メンションされていない最後の発言に返事をすべきかを判定する。(reply, end) を返す。
+
+        proactive が True のチャンネルでは、邪魔になる場合以外は返事をする判定（JUDGE_PROACTIVE.md）を使う。
+        """
         res = await self.client.chat.completions.create(
             model=self.cfg.model,
             messages=[
-                {"role": "system", "content": load(PROMPTS_DIR / "JUDGE.md", name=self.name)},
+                {"role": "system", "content": load(PROMPTS_DIR / ("JUDGE_PROACTIVE.md" if proactive else "JUDGE.md"), name=self.name)},
                 {"role": "user", "content": build_conversation(conversation, self.store, self.name)},
             ],
             max_tokens=50,
@@ -418,6 +421,20 @@ class DeepSeek:
         return out
 
     # ---- 予定のタスク ----
+    async def extract_benefits(self, text: str, *, author: str, posted_at: str) -> list[dict[str, Any]]:
+        """「報告する場」の投稿から、取得した株主優待を読み取る。優待の報告でなければ空の一覧を返す。"""
+        user = f"# 投稿（投稿日時: {posted_at}、投稿者: 〈{author}〉）\n{text}"
+        raw = await self._plain(
+            [load(PROMPTS_DIR / "BENEFITS.md", name=self.name)], user, max_tokens=1500, json_mode=True
+        )
+        try:
+            data = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            log.warning("優待の読み取りの出力を読めませんでした: %r", raw)
+            return []
+        items = data.get("items") if isinstance(data, dict) else None
+        return [i for i in items or [] if isinstance(i, dict) and i.get("company") and i.get("content")]
+
     async def run_task(self, ctx: ToolContext, *, instruction: str, owner: str, registered_at: int, repeat: str) -> str | None:
         """登録しておいたタスクを、その時刻に関数を使って実行し、投稿する文章を返す。投稿しない場合は None。"""
         messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt(ctx)}]

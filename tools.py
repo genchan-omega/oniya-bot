@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import aiohttp
 
+from market import ALERT_TAGS, MarketData, normalize_code
+from market_calendar import month_end_schedule
 from store import Rule, Store
 
 log = logging.getLogger("oniya-bot.tools")
@@ -22,6 +25,9 @@ log = logging.getLogger("oniya-bot.tools")
 SEARCH_URL = "https://api.deepseek.com/v1/tools/search"
 FETCH_URL = "https://api.deepseek.com/v1/tools/fetch"
 FETCH_MAX_CHARS = 12000  # 読み取ったページのうち、モデルに渡す最大文字数
+RESULT_MAX_CHARS = 16000  # 関数の結果としてモデルに渡す最大文字数（会話の長さが破綻しないように）
+BENEFIT_REMIND_DAYS = (14, 3)  # 優待の有効期限の何日前にリマインドするか
+BENEFIT_REMIND_HOUR = 9
 FOLLOWUP_AFTER_REMINDER_MIN = 180  # リマインダーを送ってから「ちゃんとやったか」を聞くまでの分数
 FOLLOWUP_AFTER_EVENT_MIN = 120  # 終了時刻のない予定で、開始から「どうだった」を聞くまでの分数
 NOTE_MAX_CHARS = 400  # 人物ノートの最大文字数
@@ -31,6 +37,9 @@ TASK_MAX_REGISTRATIONS = 5  # タスクの1回の実行で登録できるリマ�
 TASK_TOOL_NAMES = {
     "web_search", "read_url", "search_messages", "list_reminders", "list_events",
     "create_reminder", "add_followup",
+    # 株のデータは読むだけなので、予定の実行中（ブリーフィングなど）にも使える
+    "get_stock_info", "get_gyakuhibu_history", "estimate_gyakuhibu", "get_rights_calendar",
+    "list_disclosures", "read_disclosure", "list_watchlist", "list_benefits", "query_db",
 }
 TASK_REGISTER_TOOLS = {"create_reminder", "add_followup"}
 
@@ -247,6 +256,141 @@ TOOL_DEFS: list[dict[str, Any]] = [
         {"style": {"type": "string"}},
         ["style"],
     ),
+    # ---- 取得した優待 ----
+    _fn(
+        "add_benefit",
+        "取得した株主優待（優待券・優待品・ポイントなど）を登録する。有効期限があれば、期限の14日前と3日前にリマインドする。"
+        "「報告する場」チャンネルの投稿は bot が自動で登録するので、それ以外の場所で「○○の優待が届いた」と言われたときに使う。",
+        {
+            "company": {"type": "string", "description": "会社名"},
+            "content": {"type": "string", "description": "優待の中身（例: 食事券）"},
+            "code": {"type": "string", "description": "銘柄コード（4桁）。分からなければ省略する"},
+            "quantity": {"type": "string", "description": "枚数や金額（例: 500円×4枚）"},
+            "expires_on": {"type": "string", "description": "有効期限（YYYY-MM-DD）。分からなければ省略する"},
+            "about": {"type": "string", "description": "誰の優待か（表示名）。省略すると話している本人"},
+            "note": {"type": "string"},
+        },
+        ["company", "content"],
+    ),
+    _fn(
+        "list_benefits",
+        "登録されている取得済みの優待を、有効期限が近い順に取得する。",
+        {
+            "about": {"type": "string", "description": "誰の優待か（表示名）。「全員」なら all。省略すると話している本人"},
+            "status": {"type": "string", "enum": ["active", "used", "cancelled", "all"], "description": "既定は active（未使用）"},
+            "within_days": {"type": "integer", "description": "有効期限がこの日数以内のものだけにする"},
+        },
+        [],
+    ),
+    _fn(
+        "update_benefit",
+        "登録した優待を直す、または使った・取り消したことを記録する。使った・取り消した場合は期限前のリマインドも止める。"
+        "id は list_benefits で確認する。",
+        {
+            "id": {"type": "integer"},
+            "status": {"type": "string", "enum": ["active", "used", "cancelled"], "description": "used: 使い切った, cancelled: 登録の誤り"},
+            "company": {"type": "string"}, "content": {"type": "string"}, "code": {"type": "string"},
+            "quantity": {"type": "string"},
+            "expires_on": {"type": "string", "description": "有効期限（YYYY-MM-DD）。期限なしにするなら空文字"},
+            "note": {"type": "string"},
+        },
+        ["id"],
+    ),
+    # ---- 株のデータ ----
+    _fn(
+        "get_stock_info",
+        "銘柄の基本情報を invest-jp.net から取得する（信用区分、売買単位、優待の中身と権利日、配当、直近の逆日歩、"
+        "株式分割、直近の適時開示）。銘柄や優待について答えるときは、Web 検索より先にこれを使う。",
+        {"code": {"type": "string", "description": "銘柄コード（4桁）"}},
+        ["code"],
+    ),
+    _fn(
+        "get_gyakuhibu_history",
+        "銘柄の、過去の権利付最終日ごとの逆日歩・最高料率・日数・終値・権利落ちの値幅・配当を invest-jp.net から取得する。"
+        "逆日歩と最高料率は1株1日あたりの円。",
+        {
+            "code": {"type": "string", "description": "銘柄コード（4桁）"},
+            "month": {"type": "integer", "description": "権利月（1〜12）。省略すると全ての月"},
+        },
+        ["code"],
+    ),
+    _fn(
+        "estimate_gyakuhibu",
+        "権利付最終日に制度信用で売建（クロス取引）した場合の逆日歩の見込みを計算する。日数は暦から計算し、"
+        "過去の実績（invest-jp.net）から「過去並み」と「最高料率に張り付いた場合」の金額を出す。逆日歩の見込みは自分で計算せず必ずこれを使う。",
+        {
+            "code": {"type": "string", "description": "銘柄コード（4桁）"},
+            "shares": {"type": "integer", "description": "株数。省略すると売買単位（たいてい100株）"},
+            "month": {"type": "integer", "description": "権利月（1〜12）。省略すると次に来る優待の権利月"},
+            "year": {"type": "integer", "description": "年。省略すると次に来るその月の年"},
+        },
+        ["code"],
+    ),
+    _fn(
+        "get_rights_calendar",
+        "月末が権利確定日の場合の、権利付最終日・権利落ち日・逆日歩の日数を東証の営業日カレンダーで計算する。"
+        "権利付最終日などの日付は自分で数えず必ずこれを使う。",
+        {
+            "year": {"type": "integer"},
+            "month": {"type": "integer", "description": "1〜12。省略すると今月から3か月分"},
+        },
+        [],
+    ),
+    _fn(
+        "list_disclosures",
+        "TDnet の適時開示（bot が10分ごとに取り込んだもの）を新しい順に取得する。株のブリーフィングや、"
+        "銘柄に最近何があったかを調べるときは Web 検索より先にこれを使う。",
+        {
+            "code": {"type": "string", "description": "銘柄コード（4桁）"},
+            "days": {"type": "integer", "description": "何日前までさかのぼるか（既定は1）"},
+            "tag": {"type": "string", "enum": ["優待", "優待廃止", "分割・併合", "配当", "業績修正", "決算", "上場廃止・TOB", "自社株買い", "権利"]},
+            "keyword": {"type": "string", "description": "題名・会社名に含まれる語"},
+            "limit": {"type": "integer", "description": "最大件数（既定30、最大100）"},
+        },
+        [],
+    ),
+    _fn(
+        "read_disclosure",
+        "適時開示の PDF の本文を読む。id は list_disclosures で確認する。",
+        {"id": {"type": "string"}},
+        ["id"],
+    ),
+    _fn(
+        "watch_stock",
+        "銘柄を監視リストに入れる。優待・分割・配当・業績修正・上場廃止などの適時開示が出たら、本人にメンションで知らせる。",
+        {
+            "code": {"type": "string", "description": "銘柄コード（4桁）"},
+            "note": {"type": "string", "description": "監視する理由など（例: 12月にクロス予定）"},
+            "about": {"type": "string", "description": "誰の監視リストか（表示名）。省略すると話している本人"},
+        },
+        ["code"],
+    ),
+    _fn(
+        "unwatch_stock",
+        "銘柄を監視リストから外す。",
+        {"code": {"type": "string"}, "about": {"type": "string"}},
+        ["code"],
+    ),
+    _fn(
+        "list_watchlist",
+        "監視リストを取得する。",
+        {"about": {"type": "string", "description": "誰の監視リストか（表示名）。「全員」なら all。省略すると話している本人"}},
+        [],
+    ),
+    _fn(
+        "query_db",
+        "bot のデータベースに読み取り専用の SQL（SQLite の SELECT 文）を実行する。専用の関数では答えられない集計や検索に使う"
+        "（例: 今年いちばん逆日歩が高かった銘柄、期限切れが近い優待の会社別の件数）。結果は最大50行。読める表:\n"
+        "- stocks(code, name, credit_type, market, industry, lot_size, settlement_date, benefit_rights_date, benefit_desc, fetched_at): "
+        "get_stock_info などで一度取得した銘柄だけが入っている\n"
+        "- rights_history(code, last_cum_date, fee, max_fee, days, close_price, gap, dividend, restriction): 同上の銘柄の逆日歩の履歴\n"
+        "- disclosures(id, code, company, title, url, published_at, exchange, tags): 適時開示。published_at は UNIX 時間\n"
+        "- benefits(id, user_name, code, company, content, quantity, expires_on, status, note, created_at): このサーバーの取得済みの優待\n"
+        "- watchlist(user_name, code, note, created_at): このサーバーの監視リスト\n"
+        "- reminders(id, text, due_at, rule, mode, active), events(...): このサーバーのリマインダーと予定",
+        {"sql": {"type": "string"}},
+        ["sql"],
+    ),
 ]
 
 
@@ -254,6 +398,7 @@ class ToolRunner:
     def __init__(self, api_key: str, store: Store) -> None:
         self.api_key = api_key
         self.store = store
+        self.market = MarketData(store, store.tz)
         self._session: aiohttp.ClientSession | None = None
 
     async def session(self) -> aiohttp.ClientSession:
@@ -267,6 +412,7 @@ class ToolRunner:
     async def close(self) -> None:
         if self._session and not self._session.closed:
             await self._session.close()
+        await self.market.close()
 
     async def run(self, name: str, arguments: str, ctx: ToolContext) -> str:
         """関数を実行し、結果を JSON 文字列で返す。失敗しても例外は投げず、エラー内容を返す。"""
@@ -287,7 +433,10 @@ class ToolRunner:
             log.warning("ツール %s の実行に失敗しました: %s", name, e)
             result = {"error": str(e)}
         log.info("tool %s(%s) -> %s", name, arguments, str(result)[:200])
-        return json.dumps(result, ensure_ascii=False)
+        text = json.dumps(result, ensure_ascii=False)
+        if len(text) > RESULT_MAX_CHARS:  # 長すぎる結果は切る（条件を絞って呼び直すよう伝える）
+            text = text[:RESULT_MAX_CHARS] + "\n…（結果が長すぎるため省略。条件を絞って呼び直す）"
+        return text
 
     # ---- Web ----
     async def _post(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -495,3 +644,188 @@ class ToolRunner:
         style = str(a.get("style") or "").strip()
         self.store.set_style(ctx.guild_id, style or None)
         return {"ok": True, "style": style or None}
+
+    # ---- 取得した優待 ----
+    def _benefit_view(self, r: Any) -> dict[str, Any]:
+        out = {k: r[k] for k in ("id", "user_name", "code", "company", "content", "quantity", "expires_on", "status", "note") if r[k]}
+        if r["expires_on"] and r["status"] == "active":
+            left = (date.fromisoformat(r["expires_on"]) - self.store.now().date()).days
+            out["days_left"] = left
+        return out
+
+    async def _t_add_benefit(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        uid, name = self._resolve(a.get("about"), ctx)
+        code = normalize_code(a["code"]) if a.get("code") else None
+        expires = _date_or_none(a.get("expires_on"))
+        bid = self.store.add_benefit(
+            guild_id=ctx.guild_id, user_id=uid, user_name=name, company=str(a["company"]), content=str(a["content"]),
+            code=code, quantity=a.get("quantity"), expires_on=expires, note=a.get("note"),
+            source_channel_id=ctx.channel_id,
+        )
+        reminders = schedule_benefit_reminders(self.store, ctx.guild_id, bid, fallback_channel=ctx.channel_id)
+        return {"ok": True, "id": bid, "who": name, "expires_on": expires, "reminders": reminders}
+
+    async def _t_list_benefits(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        about = a.get("about")
+        uid = None if str(about or "").lower() in {"all", "全員"} else self._resolve(about, ctx)[0]
+        status = a.get("status") or "active"
+        before = None
+        if a.get("within_days"):
+            before = (self.store.now().date() + timedelta(days=int(a["within_days"]))).isoformat()
+        rows = self.store.list_benefits(ctx.guild_id, user_id=uid, status=None if status == "all" else status,
+                                        expires_before=before)
+        return [self._benefit_view(r) for r in rows]
+
+    async def _t_update_benefit(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        bid = int(a["id"])
+        row = self.store.get_benefit(ctx.guild_id, bid)
+        if row is None:
+            raise ValueError(f"id {bid} の優待はありません")
+        fields: dict[str, Any] = {k: a[k] for k in ("status", "company", "content", "quantity", "note") if k in a}
+        if "code" in a:
+            fields["code"] = normalize_code(a["code"]) if a["code"] else None
+        if "expires_on" in a:
+            fields["expires_on"] = _date_or_none(a["expires_on"])
+        self.store.update_benefit(ctx.guild_id, bid, **fields)
+        reminders: list[str] = []
+        if "status" in fields or "expires_on" in fields:
+            cancel_benefit_reminders(self.store, ctx.guild_id, bid)
+            reminders = schedule_benefit_reminders(self.store, ctx.guild_id, bid, fallback_channel=ctx.channel_id)
+        return {"ok": True, "benefit": self._benefit_view(self.store.get_benefit(ctx.guild_id, bid)), "reminders": reminders}
+
+    # ---- 株のデータ ----
+    async def _t_get_stock_info(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        return self.market.stock_summary(await self.market.stock(a["code"]))
+
+    async def _t_get_gyakuhibu_history(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        data = await self.market.stock(a["code"])
+        month = int(a["month"]) if a.get("month") else None
+        return {"銘柄": f"{data.get('code')} {data.get('name')}", "信用区分": data.get("credit_type"),
+                "単位": "逆日歩・最高料率は1株1日あたりの円", "履歴": self.market.rights_history(data, month)}
+
+    async def _t_estimate_gyakuhibu(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        data = await self.market.stock(a["code"])
+        today = self.store.now().date()
+        month = int(a["month"]) if a.get("month") else _next_rights_month(data.get("benefit_rights_date") or "", today)
+        if not month:
+            raise ValueError("権利月が分かりません。month を指定する")
+        year = int(a["year"]) if a.get("year") else (today.year if month >= today.month else today.year + 1)
+        shares = int(a.get("shares") or data.get("lot_size") or 100)
+        return self.market.estimate_gyakuhibu(data, shares=shares, year=year, month=month)
+
+    async def _t_get_rights_calendar(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        today = self.store.now().date()
+        if a.get("month"):
+            year = int(a.get("year") or (today.year if int(a["month"]) >= today.month else today.year + 1))
+            return [month_end_schedule(year, int(a["month"]))]
+        out = []
+        y, m = today.year, today.month
+        for _ in range(3):
+            out.append(month_end_schedule(y, m))
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        return out
+
+    async def _t_list_disclosures(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        days = max(1, min(int(a.get("days") or 1), 31))
+        since = int(self.store.now().timestamp()) - days * 86400
+        code = normalize_code(a["code"]) if a.get("code") else None
+        limit = max(1, min(int(a.get("limit") or 30), 100))
+        rows = self.store.list_disclosures(since=since, code=code, tag=a.get("tag"), keyword=a.get("keyword"), limit=limit)
+        latest = self.store.latest_disclosure_time()
+        return {
+            "取り込んだ最新の開示": self.store.fmt(latest) if latest else "まだ取り込んでいない",
+            "開示": [
+                {"id": r["id"], "時刻": self.store.fmt(r["published_at"]), "銘柄": f"{r['code']} {r['company']}",
+                 "題名": r["title"], "タグ": r["tags"] or None, "url": r["url"]}
+                for r in rows
+            ],
+        }
+
+    async def _t_read_disclosure(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        row = self.store.get_disclosure(str(a["id"]))
+        if row is None:
+            raise ValueError("その id の開示はありません。list_disclosures で確認する")
+        text = await self.market.read_pdf(row["url"], FETCH_MAX_CHARS)
+        return {"銘柄": f"{row['code']} {row['company']}", "題名": row["title"], "url": row["url"], "本文": text}
+
+    async def _t_watch_stock(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        uid, name = self._resolve(a.get("about"), ctx)
+        code = normalize_code(a["code"])
+        self.store.watch(ctx.guild_id, uid, code, a.get("note"))
+        return {"ok": True, "who": name, "code": code, "知らせる開示": sorted(ALERT_TAGS)}
+
+    async def _t_unwatch_stock(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        uid, name = self._resolve(a.get("about"), ctx)
+        return {"ok": self.store.unwatch(ctx.guild_id, uid, normalize_code(a["code"])), "who": name}
+
+    async def _t_list_watchlist(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        about = a.get("about")
+        uid = None if str(about or "").lower() in {"all", "全員"} else self._resolve(about, ctx)[0]
+        rows = self.store.list_watchlist(ctx.guild_id, uid)
+        names = {p["user_id"]: p["name"] for p in self.store.get_people(ctx.guild_id, [r["user_id"] for r in rows])}
+        return [
+            {"who": names.get(r["user_id"], str(r["user_id"])), "code": r["code"], "note": r["note"]}
+            for r in rows
+        ]
+
+    async def _t_query_db(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        return self.store.query_readonly(ctx.guild_id, str(a["sql"]))
+
+
+def _date_or_none(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    return date.fromisoformat(text[:10]).isoformat()
+
+
+def _next_rights_month(rights_text: str, today: date) -> int | None:
+    """「2月末日 / 8月末日」のような優待権利日から、次に来る権利月を出す。"""
+    months = sorted({int(m) for m in re.findall(r"(\d{1,2})月", rights_text) if 1 <= int(m) <= 12})
+    if not months:
+        return None
+    for m in months:
+        if m >= today.month:
+            return m
+    return months[0]
+
+
+def benefit_reminder_text(r: Any, days_before: int) -> str:
+    qty = f"（{r['quantity']}）" if r["quantity"] else ""
+    return (
+        f"【優待の期限】{r['company']}の{r['content']}{qty}は、有効期限が {r['expires_on']} です（あと{days_before}日）。"
+        "使い終わっていたら「使った」と教えてくれれば、記録を更新します。"
+    )
+
+
+def schedule_benefit_reminders(store: Store, guild_id: int, benefit_id: int, *, fallback_channel: int | None) -> list[str]:
+    """有効期限の前のリマインダーを作る。送り先はサーバーの知らせの送り先（なければ fallback_channel）。"""
+    r = store.get_benefit(guild_id, benefit_id)
+    if r is None or r["status"] != "active" or not r["expires_on"]:
+        return []
+    channel = store.home_channel(guild_id) or fallback_channel
+    if channel is None:
+        return []
+    expires = date.fromisoformat(r["expires_on"])
+    now = store.now()
+    ids, whens = [], []
+    for days in BENEFIT_REMIND_DAYS:
+        day = expires - timedelta(days=days)
+        due = int(datetime(day.year, day.month, day.day, BENEFIT_REMIND_HOUR, tzinfo=store.tz).timestamp())
+        if due <= now.timestamp():
+            continue
+        rid = store.add_reminder(guild_id=guild_id, channel_id=channel, user_id=r["user_id"],
+                                 text=benefit_reminder_text(r, days), due_at=due, mention_user=True)
+        ids.append(rid)
+        whens.append(store.fmt(due))
+    store.update_benefit(guild_id, benefit_id, reminder_ids=json.dumps(ids) if ids else None)
+    return whens
+
+
+def cancel_benefit_reminders(store: Store, guild_id: int, benefit_id: int) -> None:
+    r = store.get_benefit(guild_id, benefit_id)
+    if r is None or not r["reminder_ids"]:
+        return
+    for rid in json.loads(r["reminder_ids"]):
+        store.cancel_reminder(guild_id, int(rid))
+    store.update_benefit(guild_id, benefit_id, reminder_ids=None)

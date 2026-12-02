@@ -65,6 +65,15 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     -- followup_level は後から追加した列（Store.__init__ の _migrate を参照）
 );
 
+-- チャンネルごとの設定。proactive が 1 のチャンネルでは、邪魔にならない限りほぼ全ての発言に返事をする
+CREATE TABLE IF NOT EXISTS channel_settings (
+    channel_id INTEGER PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    proactive INTEGER NOT NULL DEFAULT 0,
+    benefit_reports INTEGER NOT NULL DEFAULT 0,  -- 1: 取得した優待の報告を読み取って登録するチャンネル
+    home INTEGER NOT NULL DEFAULT 0              -- 1: 発言できないチャンネルの件で、bot が知らせを送るチャンネル
+);
+
 -- 人物ノート。サーバーのメンバー1人につき1枚。会話が終わるたびに書き直す（追記ではない）
 CREATE TABLE IF NOT EXISTS people (
     guild_id INTEGER NOT NULL,
@@ -110,6 +119,83 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages (channel_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_guild ON messages (guild_id, created_at);
+
+-- 取得した優待（「報告する場」の投稿や会話から登録する）。期限の前にリマインドする
+CREATE TABLE IF NOT EXISTS benefits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    user_name TEXT NOT NULL,
+    code TEXT,                         -- 銘柄コード（分かる場合）
+    company TEXT NOT NULL,             -- 会社名
+    content TEXT NOT NULL,             -- 優待の中身（例: 食事券 500円×4枚）
+    quantity TEXT,                     -- 枚数・金額など
+    expires_on TEXT,                   -- 有効期限（YYYY-MM-DD）。期限がない・不明なら NULL
+    status TEXT NOT NULL DEFAULT 'active',  -- active / used / cancelled
+    note TEXT,
+    source_channel_id INTEGER,
+    source_message_id INTEGER,
+    reminder_ids TEXT,                 -- 期限前のリマインダーの ID（JSON の配列）
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_benefits_guild ON benefits (guild_id, status, expires_on);
+
+-- 監視している銘柄。適時開示が出たら知らせる
+CREATE TABLE IF NOT EXISTS watchlist (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    note TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id, code)
+);
+
+-- invest-jp.net の銘柄ページを分解したもの（data は JSON）。stocks・rights_history はそこから作る検索用の表
+CREATE TABLE IF NOT EXISTS stock_pages (
+    code TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stocks (
+    code TEXT PRIMARY KEY,
+    name TEXT,
+    credit_type TEXT,                  -- 貸借 / 信用 / 非制度
+    market TEXT,
+    industry TEXT,
+    lot_size INTEGER,
+    settlement_date TEXT,
+    benefit_rights_date TEXT,          -- 例: 2月末日 / 8月末日
+    benefit_desc TEXT,
+    fetched_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rights_history (
+    code TEXT NOT NULL,
+    last_cum_date TEXT NOT NULL,       -- 権利付最終日
+    fee REAL,                          -- 逆日歩（1株1日あたり円）
+    max_fee REAL,                      -- 最高料率（1株1日あたり円）
+    days INTEGER,                      -- 逆日歩の日数
+    close_price REAL,
+    gap REAL,                          -- 権利落ちの値幅
+    dividend REAL,
+    restriction TEXT,
+    PRIMARY KEY (code, last_cum_date)
+);
+
+-- TDnet の適時開示
+CREATE TABLE IF NOT EXISTS disclosures (
+    id TEXT PRIMARY KEY,               -- PDF のファイル名
+    code TEXT NOT NULL,
+    company TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    published_at INTEGER NOT NULL,
+    exchange TEXT,
+    tags TEXT NOT NULL,                -- 「優待」「分割・併合」などを , でつないだもの
+    notified INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_disclosures_time ON disclosures (published_at);
+CREATE INDEX IF NOT EXISTS idx_disclosures_code ON disclosures (code, published_at);
 """
 
 
@@ -197,6 +283,7 @@ class Rule:
 class Store:
     def __init__(self, path: Path, tz: ZoneInfo) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
@@ -209,6 +296,10 @@ class Store:
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(guild_settings)")}
         if "followup_level" not in cols:
             self.db.execute("ALTER TABLE guild_settings ADD COLUMN followup_level TEXT")
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(channel_settings)")}
+        for col in ("benefit_reports", "home"):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE channel_settings ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(reminders)")}
         if "mode" not in cols:
             self.db.execute("ALTER TABLE reminders ADD COLUMN mode TEXT NOT NULL DEFAULT 'post'")
@@ -400,6 +491,10 @@ class Store:
             "予定": q("SELECT COUNT(*) FROM events"),
             "人物ノート": q("SELECT COUNT(*) FROM people WHERE note IS NOT NULL"),
             "気にかけること": q("SELECT COUNT(*) FROM followups WHERE status = 'pending'"),
+            "優待": q("SELECT COUNT(*) FROM benefits WHERE status = 'active'"),
+            "監視銘柄": q("SELECT COUNT(*) FROM watchlist"),
+            "銘柄データ": q("SELECT COUNT(*) FROM stocks"),
+            "適時開示": q("SELECT COUNT(*) FROM disclosures"),
         }
 
     def recent_messages(self, channel_id: int, limit: int, since: int | None = None) -> list[LoggedMessage]:
@@ -444,6 +539,257 @@ class Store:
             (guild_id, style),
         )
         self.db.commit()
+
+    # ---- チャンネルの役割（積極的に話す・優待の報告・知らせの送り先） ----
+    CHANNEL_FLAGS = ("proactive", "benefit_reports", "home")
+
+    def channel_flags(self, channel_id: int) -> dict[str, bool]:
+        row = self.db.execute("SELECT * FROM channel_settings WHERE channel_id = ?", (channel_id,)).fetchone()
+        return {f: bool(row and row[f]) for f in self.CHANNEL_FLAGS}
+
+    def is_proactive(self, channel_id: int) -> bool:
+        return self.channel_flags(channel_id)["proactive"]
+
+    def is_benefit_report_channel(self, channel_id: int) -> bool:
+        return self.channel_flags(channel_id)["benefit_reports"]
+
+    def set_channel_flag(self, guild_id: int, channel_id: int, flag: str, on: bool) -> None:
+        if flag not in self.CHANNEL_FLAGS:
+            raise ValueError(flag)
+        if flag == "home" and on:  # 知らせの送り先はサーバーに1つだけ
+            self.db.execute("UPDATE channel_settings SET home = 0 WHERE guild_id = ?", (guild_id,))
+        self.db.execute(
+            f"INSERT INTO channel_settings (channel_id, guild_id, {flag}) VALUES (?, ?, ?)"
+            f" ON CONFLICT(channel_id) DO UPDATE SET {flag} = excluded.{flag}",
+            (channel_id, guild_id, int(on)),
+        )
+        self.db.commit()
+
+    def home_channel(self, guild_id: int) -> int | None:
+        """bot が知らせを送るチャンネル。設定がなければ、積極的に話すチャンネルのどれか。"""
+        row = self.db.execute(
+            "SELECT channel_id FROM channel_settings WHERE guild_id = ? AND (home = 1 OR proactive = 1)"
+            " ORDER BY home DESC, channel_id LIMIT 1",
+            (guild_id,),
+        ).fetchone()
+        return row["channel_id"] if row else None
+
+    # ---- 発言への追記（画像の読み取り結果など） ----
+    def append_message_content(self, message_id: int, extra: str) -> None:
+        self.db.execute("UPDATE messages SET content = content || ? WHERE id = ?", ("\n" + extra, message_id))
+        self.db.commit()
+
+    # ---- 取得した優待 ----
+    def add_benefit(
+        self, *, guild_id: int, user_id: int, user_name: str, company: str, content: str,
+        code: str | None = None, quantity: str | None = None, expires_on: str | None = None,
+        note: str | None = None, source_channel_id: int | None = None, source_message_id: int | None = None,
+    ) -> int:
+        now = int(time.time())
+        cur = self.db.execute(
+            "INSERT INTO benefits (guild_id, user_id, user_name, code, company, content, quantity, expires_on, note,"
+            " source_channel_id, source_message_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (guild_id, user_id, user_name, code, company, content, quantity, expires_on, note,
+             source_channel_id, source_message_id, now, now),
+        )
+        self.db.commit()
+        return int(cur.lastrowid)
+
+    def get_benefit(self, guild_id: int, benefit_id: int) -> sqlite3.Row | None:
+        return self.db.execute(
+            "SELECT * FROM benefits WHERE id = ? AND guild_id = ?", (benefit_id, guild_id)
+        ).fetchone()
+
+    BENEFIT_FIELDS = ("code", "company", "content", "quantity", "expires_on", "status", "note", "reminder_ids")
+
+    def update_benefit(self, guild_id: int, benefit_id: int, **fields: Any) -> bool:
+        fields = {k: v for k, v in fields.items() if k in self.BENEFIT_FIELDS}
+        if not fields:
+            return False
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        cur = self.db.execute(
+            f"UPDATE benefits SET {sets}, updated_at = ? WHERE id = ? AND guild_id = ?",
+            (*fields.values(), int(time.time()), benefit_id, guild_id),
+        )
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def list_benefits(
+        self, guild_id: int, *, user_id: int | None = None, status: str | None = "active",
+        expires_before: str | None = None, limit: int = 50,
+    ) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM benefits WHERE guild_id = ?"
+        args: list[Any] = [guild_id]
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            args.append(user_id)
+        if status:
+            sql += " AND status = ?"
+            args.append(status)
+        if expires_before:
+            sql += " AND expires_on IS NOT NULL AND expires_on <= ?"
+            args.append(expires_before)
+        sql += " ORDER BY expires_on IS NULL, expires_on, id LIMIT ?"
+        args.append(limit)
+        return self.db.execute(sql, args).fetchall()
+
+    def benefits_from_message(self, message_id: int) -> list[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM benefits WHERE source_message_id = ?", (message_id,)).fetchall()
+
+    # ---- 監視銘柄 ----
+    def watch(self, guild_id: int, user_id: int, code: str, note: str | None) -> None:
+        self.db.execute(
+            "INSERT INTO watchlist (guild_id, user_id, code, note, created_at) VALUES (?,?,?,?,?)"
+            " ON CONFLICT(guild_id, user_id, code) DO UPDATE SET note = excluded.note",
+            (guild_id, user_id, code, note, int(time.time())),
+        )
+        self.db.commit()
+
+    def unwatch(self, guild_id: int, user_id: int, code: str) -> bool:
+        cur = self.db.execute(
+            "DELETE FROM watchlist WHERE guild_id = ? AND user_id = ? AND code = ?", (guild_id, user_id, code)
+        )
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def list_watchlist(self, guild_id: int, user_id: int | None = None) -> list[sqlite3.Row]:
+        if user_id is None:
+            return self.db.execute("SELECT * FROM watchlist WHERE guild_id = ? ORDER BY code", (guild_id,)).fetchall()
+        return self.db.execute(
+            "SELECT * FROM watchlist WHERE guild_id = ? AND user_id = ? ORDER BY code", (guild_id, user_id)
+        ).fetchall()
+
+    def interested_users(self, code: str) -> list[tuple[int, int, str]]:
+        """その銘柄を監視している人と、その銘柄の優待を使わずに持っている人。(guild_id, user_id, 理由) の一覧。"""
+        rows = self.db.execute(
+            "SELECT guild_id, user_id, '監視中' AS why FROM watchlist WHERE code = ?"
+            " UNION SELECT guild_id, user_id, '優待を保有中' FROM benefits WHERE code = ? AND status = 'active'",
+            (code, code),
+        ).fetchall()
+        seen: dict[tuple[int, int], str] = {}
+        for r in rows:
+            seen.setdefault((r["guild_id"], r["user_id"]), r["why"])
+        return [(g, u, why) for (g, u), why in seen.items()]
+
+    # ---- invest-jp.net の銘柄ページ ----
+    def get_stock_page(self, code: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT data, fetched_at FROM stock_pages WHERE code = ?", (code,)).fetchone()
+        return {"data": json.loads(row["data"]), "fetched_at": row["fetched_at"]} if row else None
+
+    def save_stock_page(self, code: str, data: dict[str, Any]) -> None:
+        now = int(time.time())
+        self.db.execute(
+            "INSERT INTO stock_pages (code, data, fetched_at) VALUES (?,?,?)"
+            " ON CONFLICT(code) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at",
+            (code, json.dumps(data, ensure_ascii=False), now),
+        )
+        self.db.execute(
+            "INSERT OR REPLACE INTO stocks (code, name, credit_type, market, industry, lot_size, settlement_date,"
+            " benefit_rights_date, benefit_desc, fetched_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (code, data.get("name"), data.get("credit_type"), data.get("market"), data.get("industry"),
+             data.get("lot_size"), data.get("settlement_date"), data.get("benefit_rights_date"),
+             data.get("benefit_desc"), now),
+        )
+        for f in data.get("fees") or []:
+            self.db.execute(
+                "INSERT OR REPLACE INTO rights_history (code, last_cum_date, fee, max_fee, days, close_price, gap,"
+                " dividend, restriction) VALUES (?,?,?,?,?,?,?,?,?)",
+                (code, f.get("date"), f.get("fee"), f.get("max_fee"), f.get("days"), f.get("close_price"),
+                 f.get("gap"), f.get("dividend"), f.get("restriction") or None),
+            )
+        self.db.commit()
+
+    # ---- 適時開示 ----
+    def add_disclosures(self, items: list[Any]) -> list[Any]:
+        """まだ保存していない開示だけを保存し、それを返す。"""
+        new = []
+        for d in items:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO disclosures (id, code, company, title, url, published_at, exchange, tags)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (d.id, d.code, d.company, d.title, d.url, d.published_at, d.exchange, ",".join(d.tags)),
+            )
+            if cur.rowcount:
+                new.append(d)
+        self.db.commit()
+        return new
+
+    def list_disclosures(
+        self, *, since: int, code: str | None = None, tag: str | None = None,
+        keyword: str | None = None, limit: int = 30,
+    ) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM disclosures WHERE published_at >= ?"
+        args: list[Any] = [since]
+        if code:
+            sql += " AND code = ?"
+            args.append(code)
+        if tag:
+            sql += " AND (',' || tags || ',') LIKE ?"
+            args.append(f"%,{tag},%")
+        if keyword:
+            sql += " AND (title LIKE ? OR company LIKE ?)"
+            args += [f"%{keyword}%", f"%{keyword}%"]
+        sql += " ORDER BY published_at DESC LIMIT ?"
+        args.append(limit)
+        return self.db.execute(sql, args).fetchall()
+
+    def get_disclosure(self, disclosure_id: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM disclosures WHERE id = ?", (disclosure_id,)).fetchone()
+
+    def latest_disclosure_time(self) -> int | None:
+        row = self.db.execute("SELECT MAX(published_at) AS t FROM disclosures").fetchone()
+        return row["t"] if row else None
+
+    # ---- 読み取り専用の SQL（DeepSeek の query_db から使う） ----
+    # どのサーバーでも同じ内容の表は、そのまま読ませる
+    QUERY_GLOBAL_TABLES = ("stocks", "rights_history", "disclosures")
+    # サーバーごとの表は、そのサーバーの行だけを見せるビューを同じ名前で作って読ませる
+    QUERY_GUILD_TABLES = {
+        "benefits": "SELECT id, user_name, code, company, content, quantity, expires_on, status, note, created_at"
+                    " FROM main.benefits WHERE guild_id = {gid}",
+        "watchlist": "SELECT p.name AS user_name, w.code, w.note, w.created_at FROM main.watchlist w"
+                     " LEFT JOIN main.people p ON p.guild_id = w.guild_id AND p.user_id = w.user_id WHERE w.guild_id = {gid}",
+        "reminders": "SELECT id, text, due_at, rule, mode, active FROM main.reminders WHERE guild_id = {gid}",
+        "events": "SELECT * FROM main.events WHERE guild_id = {gid}",
+    }
+
+    def query_readonly(self, guild_id: int, sql: str, *, max_rows: int = 50, max_cell: int = 300) -> dict[str, Any]:
+        """SELECT 文を読み取り専用の接続で実行する。読める表は QUERY_GLOBAL_TABLES と QUERY_GUILD_TABLES だけ。"""
+        conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
+        try:
+            for name, body in self.QUERY_GUILD_TABLES.items():
+                conn.execute(f"CREATE TEMP VIEW {name} AS {body.format(gid=int(guild_id))}")
+            views = set(self.QUERY_GUILD_TABLES)
+            allowed_tables = set(self.QUERY_GLOBAL_TABLES)
+            # ビューの中で読む表（ビュー経由のときは source にビュー名が入る）
+            view_sources = {"benefits", "watchlist", "people", "reminders", "events"}
+
+            def authorize(action: int, arg1: Any, arg2: Any, dbname: Any, source: Any) -> int:
+                if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE):
+                    return sqlite3.SQLITE_OK
+                if action == sqlite3.SQLITE_READ:
+                    if dbname == "temp" or arg1 in allowed_tables:
+                        return sqlite3.SQLITE_OK
+                    if source in views and arg1 in view_sources:
+                        return sqlite3.SQLITE_OK
+                return sqlite3.SQLITE_DENY
+
+            conn.set_authorizer(authorize)
+            deadline = time.monotonic() + 3.0
+            conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
+            cur = conn.execute(sql)
+            cols = [c[0] for c in cur.description or []]
+            rows = cur.fetchmany(max_rows + 1)
+        except sqlite3.DatabaseError as e:
+            raise ValueError(f"SQL を実行できません: {e}") from e
+        finally:
+            conn.close()
+        clip = lambda v: v[:max_cell] + "…" if isinstance(v, str) and len(v) > max_cell else v
+        return {
+            "columns": cols,
+            "rows": [[clip(v) for v in r] for r in rows[:max_rows]],
+            "truncated": len(rows) > max_rows,
+        }
 
     # ---- 気にかけることの頻度 ----
     def get_followup_level(self, guild_id: int) -> str:

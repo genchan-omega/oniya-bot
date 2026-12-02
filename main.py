@@ -32,7 +32,9 @@ from openai import APIStatusError, OpenAIError
 from llm import DeepSeek, LLMConfig, history_window
 from prompts import load_profile
 from store import LoggedMessage, Rule, Store
-from tools import ToolContext
+from market import ALERT_TAGS, normalize_code
+from tools import ToolContext, schedule_benefit_reminders
+from vision import IMAGE_TYPES, Vision
 
 load_dotenv()
 
@@ -59,6 +61,11 @@ def _bool_env(name: str, default: bool) -> bool:
 CONTEXT_MAX = int(os.getenv("CONTEXT_MAX", "60"))
 CONTEXT_KEEP = int(os.getenv("CONTEXT_KEEP", "30"))
 CONVERSATION_TIMEOUT = int(os.getenv("CONVERSATION_TIMEOUT", "600"))  # 秒
+# メンションなしの発言は、続けて書かれるのを少し待ってから判定する（最後の発言にだけ返事をするため）
+JUDGE_DELAY = float(os.getenv("JUDGE_DELAY", "4"))
+TDNET_POLL_MIN = int(os.getenv("TDNET_POLL_MIN", "10"))  # TDnet の適時開示を取り込む間隔（分）。0 で取り込まない
+TDNET_HOURS = (7, 24)  # 取り込む時間帯（時）。開示はほとんどこの時間に出る
+ALERT_MAX_AGE_SEC = 3 * 3600  # これより古い開示は、新しく取り込んでも知らせない（初回の取り込みで大量に送らないため）
 LOG_RETENTION_DAYS = int(os.getenv("LOG_RETENTION_DAYS", "180"))  # 発言の記録を残す日数
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Tokyo"))
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
@@ -143,11 +150,13 @@ intents.message_content = True  # Developer Portal で Message Content Intent �
 
 
 class OniyaBot(discord.Client):
-    def __init__(self, deepseek: DeepSeek, store: Store) -> None:
+    def __init__(self, deepseek: DeepSeek, store: Store, vision: Vision) -> None:
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions(everyone=True, roles=True))
         self.tree = app_commands.CommandTree(self)
         self.deepseek = deepseek
         self.store = store
+        self.vision = vision
+        self.image_text: dict[int, str | None] = {}  # 読み取った画像の書き起こし（発言 ID ごと。同じ画像を2回読まない）
         self.channels: dict[int, ChannelState] = {}
         self.backfilled: set[int] = set()  # 起動後に過去の発言を読み込んだチャンネル
         self.running_tasks: set[asyncio.Task] = set()  # 実行中のタスク（schedule_task で登録した予定）
@@ -219,6 +228,86 @@ class OniyaBot(discord.Client):
         ref = message.reference.resolved if message.reference else None
         return isinstance(ref, discord.Message) and ref.author.id == self.user.id
 
+    def calls_name(self, message: discord.Message) -> bool:
+        """メンションはないが、bot の名前（人格の名前や Discord 上の表示名）が書かれているか。"""
+        assert self.user is not None
+        names = {self.deepseek.name, self.user.name, self.user.display_name}
+        me = message.guild.me if message.guild else None
+        if me is not None:
+            names.add(me.display_name)
+        text = message_text(message).casefold()
+        return any(n and n.casefold() in text for n in names)
+
+    def newer_human_message(self, channel_id: int, message_id: int) -> bool:
+        """この発言より後に、人の発言が来ているか。"""
+        return any(m.id > message_id and not m.is_bot for m in self.store.recent_messages(channel_id, 10))
+
+    def can_speak(self, channel: discord.abc.Messageable) -> bool:
+        """そのチャンネルに bot が発言できるか（権限のないチャンネルでは返事の判定もしない）。"""
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            return True
+        perms = channel.permissions_for(guild.me)  # type: ignore[union-attr]
+        return perms.send_messages and perms.view_channel
+
+    async def read_images(self, message: discord.Message) -> str | None:
+        """添付画像を読み取り、書き起こしを発言の記録に書き足す。読み取れなければ None。"""
+        if message.id in self.image_text:
+            return self.image_text[message.id]
+        images = [
+            (a.url, (a.content_type or "").split(";")[0]) for a in message.attachments
+            if (a.content_type or "").split(";")[0] in IMAGE_TYPES
+        ]
+        if not images or not self.vision.enabled:
+            return None
+        text = await self.vision.describe(images)
+        self.image_text[message.id] = text
+        if len(self.image_text) > 500:
+            self.image_text.pop(next(iter(self.image_text)))
+        if text:
+            self.store.append_message_content(message.id, "[画像の内容]\n" + text)
+        return text
+
+    async def ingest_benefit_report(self, message: discord.Message) -> None:
+        """「報告する場」の投稿から取得した優待を読み取って登録し、期限前のリマインダーを作る。"""
+        if not message.guild or self.store.benefits_from_message(message.id):
+            return
+        text = message_text(message)
+        images = await self.read_images(message)
+        if images:
+            text += "\n[画像の内容]\n" + images
+        try:
+            items = await self.deepseek.extract_benefits(
+                text, author=message.author.display_name, posted_at=self.store.fmt(int(message.created_at.timestamp())) or ""
+            )
+        except OpenAIError:
+            log.exception("優待の報告の読み取りに失敗しました")
+            return
+        if not items:
+            return
+        for item in items:
+            try:
+                code = normalize_code(item["code"]) if item.get("code") else None
+            except ValueError:
+                code = None
+            expires = item.get("expires_on")
+            try:
+                expires = datetime.fromisoformat(str(expires)[:10]).date().isoformat() if expires else None
+            except ValueError:
+                expires = None
+            bid = self.store.add_benefit(
+                guild_id=message.guild.id, user_id=message.author.id, user_name=message.author.display_name,
+                company=str(item["company"]), content=str(item["content"]), code=code,
+                quantity=item.get("quantity"), expires_on=expires, note=item.get("note"),
+                source_channel_id=message.channel.id, source_message_id=message.id,
+            )
+            whens = schedule_benefit_reminders(self.store, message.guild.id, bid, fallback_channel=None)
+            log.info("優待を登録しました id=%s %s %s 期限=%s リマインダー=%s", bid, item["company"], item["content"], expires, whens)
+        try:
+            await message.add_reaction("✅")  # 登録したことを投稿者に知らせる（権限がなければ何もしない）
+        except discord.DiscordException:
+            pass
+
     async def generate(self, state: ChannelState, conversation: list[LoggedMessage], ctx: ToolContext) -> str:
         try:
             text = await self.deepseek.answer(conversation, ctx)
@@ -238,7 +327,13 @@ class OniyaBot(discord.Client):
         async with message.channel.typing():
             text = await self.generate(state, conversation, ctx)
         chunks = split_message(text)
-        await message.reply(chunks[0], mention_author=False)  # 送った発言は on_message で記録される
+        # 返事をする発言がチャンネルの最新なら、どれへの返事か明らかなので返信を付けずに送る。
+        # 考えている間に別の発言が来ていたら、どれへの返事か分かるように返信で送る。
+        # 送った発言は on_message で記録される
+        if getattr(message.channel, "last_message_id", None) == message.id:
+            await message.channel.send(chunks[0])
+        else:
+            await message.reply(chunks[0], mention_author=False)
         for chunk in chunks[1:]:
             await message.channel.send(chunk)
 
@@ -414,6 +509,46 @@ class OniyaBot(discord.Client):
         state.extend(now_ts)  # 返信しなくても答えられるよう、そのチャンネルを会話中にする
         log.info("声かけ %s を送りました: %s", fid, row["topic"])
 
+    @tasks.loop(minutes=max(1, TDNET_POLL_MIN))
+    async def tdnet_poller(self) -> None:
+        """TDnet の今日の適時開示を取り込み、監視銘柄・保有中の優待の銘柄の重要な開示を知らせる。"""
+        now = self.store.now()
+        first = self.store.latest_disclosure_time() is None
+        if not first and not (TDNET_HOURS[0] <= now.hour < TDNET_HOURS[1]):
+            return
+        days = [now.date()] + ([now.date() - timedelta(days=1)] if first or now.hour < TDNET_HOURS[0] + 1 else [])
+        market = self.deepseek.tools.market
+        fetched = []
+        for day in days:
+            try:
+                fetched += await market.fetch_tdnet_day(day)
+            except Exception:
+                log.exception("TDnet の取り込みに失敗しました day=%s", day)
+        new = self.store.add_disclosures(fetched)
+        if new:
+            log.info("適時開示を %d 件取り込みました", len(new))
+        await self.alert_disclosures([d for d in new if time.time() - d.published_at < ALERT_MAX_AGE_SEC])
+
+    async def alert_disclosures(self, items: list) -> None:
+        # (guild_id, user_id) ごとにまとめて、サーバーの知らせの送り先に送る
+        per_user: dict[tuple[int, int], list[str]] = {}
+        for d in items:
+            tags = [t for t in d.tags if t in ALERT_TAGS]
+            if not tags:
+                continue
+            for guild_id, user_id, why in self.store.interested_users(d.code):
+                line = f"- {d.code} {d.company}【{'・'.join(tags)}】{d.title}（{why}）\n  <{d.url}>"
+                per_user.setdefault((guild_id, user_id), []).append(line)
+        for (guild_id, user_id), lines in per_user.items():
+            channel = self.store.home_channel(guild_id)
+            if channel is None:
+                log.warning("知らせの送り先がないため、開示の知らせを送れません guild=%s", guild_id)
+                continue
+            try:
+                await self.send_to(channel, f"<@{user_id}> 📰 気にしている銘柄に適時開示が出ました\n" + "\n".join(lines))
+            except discord.DiscordException:
+                log.exception("開示の知らせを送れませんでした")
+
     @tasks.loop(hours=24)
     async def pruner(self) -> None:
         removed = self.store.prune_messages(int(time.time()) - LOG_RETENTION_DAYS * 86400)
@@ -425,6 +560,8 @@ class OniyaBot(discord.Client):
         await self.wait_until_ready()
         if not self.pruner.is_running():
             self.pruner.start()
+        if TDNET_POLL_MIN > 0 and not self.tdnet_poller.is_running():
+            self.tdnet_poller.start()
 
     @scheduler.error
     async def scheduler_error(self, error: BaseException) -> None:
@@ -432,8 +569,8 @@ class OniyaBot(discord.Client):
         self.scheduler.restart()
 
 
-def create_bot(deepseek: DeepSeek, store: Store) -> OniyaBot:
-    bot = OniyaBot(deepseek, store)
+def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
+    bot = OniyaBot(deepseek, store, vision)
 
     @bot.event
     async def on_ready() -> None:
@@ -453,19 +590,41 @@ def create_bot(deepseek: DeepSeek, store: Store) -> OniyaBot:
                 store.touch_person(message.guild.id, message.author.id, message.author.display_name)
         if message.author.bot or not message_text(message):
             return
+        if message.guild and store.is_benefit_report_channel(message.channel.id):
+            # 優待の報告は、返事とは別に読み取って登録する（発言できないチャンネルでもよい）
+            job = asyncio.create_task(bot.ingest_benefit_report(message))
+            bot.running_tasks.add(job)
+            job.add_done_callback(bot.running_tasks.discard)
+        if not bot.can_speak(message.channel):
+            return  # 発言できないチャンネルでは、名前を呼ばれても判定しない（判定の料金がむだになるため）
 
         addressed = bot.is_addressed(message)
         state = bot.state(message.channel.id, message.guild.id if message.guild else 0)
-        if not addressed and not state.is_active():
-            return  # 会話中でなければ、メンションされていない発言には返事をしない
+        proactive = store.is_proactive(message.channel.id)
+        # メンションも返信もない発言は、次のどれかのときだけ判定する。それ以外は返事をしない
+        #   - 積極的に話すチャンネル（/channel proactive:True）
+        #   - 会話中（bot の最後の返事から CONVERSATION_TIMEOUT 秒以内）
+        #   - bot の名前が書かれている
+        if not addressed and not (proactive or state.is_active() or bot.calls_name(message)):
+            return
 
+        if not addressed:
+            await asyncio.sleep(JUDGE_DELAY)
         async with state.lock:
             await bot.backfill(message.channel, message.channel.id)
+            if not addressed and bot.newer_human_message(message.channel.id, message.id):
+                return  # 後から来た発言の方で、まとめて判定する
+            await bot.read_images(message)  # 画像は書き起こして、判定・返事の前に発言の記録へ書き足す
+            ref = message.reference.resolved if message.reference else None
+            if isinstance(ref, discord.Message):
+                await bot.read_images(ref)  # 画像への返信で「これ何？」と聞かれた場合
             if addressed:
                 await bot.respond(message, state)
                 return
             try:
-                reply, end = await bot.deepseek.should_reply(bot.conversation(state, message.channel.id, message.id))
+                reply, end = await bot.deepseek.should_reply(
+                    bot.conversation(state, message.channel.id, message.id), proactive=proactive
+                )
             except OpenAIError:
                 log.exception("返事の要否の判定に失敗しました")
                 return
@@ -512,6 +671,44 @@ def create_bot(deepseek: DeepSeek, store: Store) -> OniyaBot:
         for chunk in chunks[1:]:
             await interaction.followup.send(chunk, ephemeral=True)
 
+    @bot.tree.command(name="channel", description="このチャンネルでの bot の役割を表示・変更する")
+    @app_commands.describe(
+        proactive="積極的に話す: 邪魔にならない限り、ほぼ全ての発言に返事をする",
+        benefit_reports="優待の報告: 投稿から取得した優待を読み取って登録し、有効期限の前にリマインドする",
+        home="知らせの送り先: 優待の期限・適時開示などの知らせを送るチャンネル（サーバーに1つ）",
+    )
+    async def channel_command(
+        interaction: discord.Interaction, proactive: bool | None = None,
+        benefit_reports: bool | None = None, home: bool | None = None,
+    ) -> None:
+        cid = interaction.channel_id or 0
+        gid = interaction.guild_id or 0
+        changes = {k: v for k, v in (("proactive", proactive), ("benefit_reports", benefit_reports), ("home", home)) if v is not None}
+        notice = ""
+        if changes:
+            perms = getattr(interaction.user, "guild_permissions", None)
+            if perms is None or not perms.manage_channels:
+                notice = "設定を変えるにはチャンネル管理の権限が必要です。\n\n"
+            else:
+                for flag, on in changes.items():
+                    store.set_channel_flag(gid, cid, flag, on)
+                notice = "設定を変えました。\n\n"
+        flags = store.channel_flags(cid)
+        mark = lambda on: "オン" if on else "オフ"
+        home_cid = store.home_channel(gid)
+        lines = [
+            notice + "**このチャンネルでの bot の役割**",
+            f"- 積極的に話す: {mark(flags['proactive'])}",
+            f"- 優待の報告を読み取る: {mark(flags['benefit_reports'])}",
+            f"- 知らせの送り先: {mark(flags['home'])}",
+            "",
+            f"サーバーの知らせの送り先: {f'<#{home_cid}>' if home_cid else '未設定（優待の期限・適時開示の知らせを送れません）'}",
+            f"画像の読み取り: {'オン' if bot.vision.enabled else 'オフ（GEMINI_API_KEY が未設定）'}",
+        ]
+        if not bot.can_speak(interaction.channel):  # type: ignore[arg-type]
+            lines.append("※ bot はこのチャンネルに発言する権限がないため、ここでは返事をしません。")
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
     @bot.tree.command(name="checkin", description="bot から声をかける「気にかけること」の一覧と頻度")
     @app_commands.describe(level="声をかける頻度（変更にはサーバー管理の権限が要る）")
     @app_commands.choices(level=[app_commands.Choice(name=v, value=k) for k, v in FOLLOWUP_LEVEL_NAMES.items()])
@@ -551,7 +748,9 @@ def main() -> None:
     # 再デプロイ後もこの件数が0に戻らなければ、ボリュームにデータが残っている
     log.info("保存されている件数: %s", ", ".join(f"{k} {v}" for k, v in store.counts().items()))
     deepseek = DeepSeek(api_key, store, load_llm_config(), load_profile(PROFILE))
-    create_bot(deepseek, store).run(token, log_handler=None)
+    vision = Vision(os.getenv("GEMINI_API_KEY") or None, os.getenv("GEMINI_MODEL", "gemini-flash-latest"))
+    log.info("画像の読み取り: %s", f"オン（{vision.model}）" if vision.enabled else "オフ（GEMINI_API_KEY が未設定）")
+    create_bot(deepseek, store, vision).run(token, log_handler=None)
 
 
 if __name__ == "__main__":
