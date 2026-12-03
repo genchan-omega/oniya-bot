@@ -14,9 +14,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,6 +29,7 @@ REPO_DIR = Path(__file__).resolve().parent
 CHECK_IMPORTS = "import main, llm, store, tools, market, market_calendar, investjp_parse, prompts, vision, updater"
 STEP_TIMEOUT = 600  # 1つの手順を待つ秒数（ラズパイの uv sync は時間がかかることがある）
 OUTPUT_MAX_CHARS = 1500
+RESTART_NOTE_MAX_AGE = 900  # 再起動のメモをこの秒数より古ければ捨てる（何かで起動が大きく遅れた場合など）
 
 
 @dataclass
@@ -118,3 +121,22 @@ async def _sync_and_check(uv: str) -> tuple[str, str] | None:
     if code != 0:
         return "新しいコードを読み込めませんでした", _tail(out)
     return None
+
+
+def save_restart_note(path: Path, **note: object) -> None:
+    """再起動の前に、どこで /update されたかを書き残す（起動し直したあと、そのチャンネルで一言送るため）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({**note, "at": int(time.time())}, ensure_ascii=False))
+
+
+def pop_restart_note(path: Path) -> dict | None:
+    """書き残したメモを読んで消す（1回だけ使う）。なければ・古ければ None。"""
+    try:
+        note = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    finally:
+        path.unlink(missing_ok=True)
+    if time.time() - int(note.get("at", 0)) > RESTART_NOTE_MAX_AGE:
+        return None
+    return note

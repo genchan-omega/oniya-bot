@@ -12,13 +12,17 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import aiohttp
 
+import skills
 from market import ALERT_TAGS, MarketData, normalize_code
 from market_calendar import month_end, month_end_schedule, rights_schedule
-from store import Rule, Store
+from store import LoggedMessage, Rule, Store
+
+if TYPE_CHECKING:
+    from llm import DeepSeek
 
 log = logging.getLogger("oniya-bot.tools")
 
@@ -43,6 +47,22 @@ TASK_TOOL_NAMES = {
     "list_disclosures", "read_disclosure", "list_watchlist", "list_benefits", "list_crosses", "query_db",
 }
 TASK_REGISTER_TOOLS = {"create_reminder", "add_followup"}
+TASK_TOOL_NAMES |= {"list_channels", "read_channel", "analyze_channel", "read_skill"}
+READ_CHANNEL_MAX = 300  # read_channel で一度に読む最大の発言数
+ANALYZE_DEFAULT_MESSAGES = 3000  # analyze_channel で読む発言数の既定（新しい方から）
+ANALYZE_MAX_MESSAGES = 10000
+
+
+class ChannelSource(Protocol):
+    """Discord のチャンネルを読む口（main.py が discord.py で実装する）。"""
+
+    async def readable_channels(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+        """bot が読めて、user_id の人も読めるチャンネル。{"id", "name", "category", "type"} の一覧。"""
+        ...
+
+    async def history(self, channel_id: int, *, after: int | None, limit: int) -> list[LoggedMessage]:
+        """チャンネルの発言を、新しい方から limit 件まで（after は UNIX 時間）。古い順に並べて返す。"""
+        ...
 
 
 @dataclass
@@ -151,6 +171,47 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "days": {"type": "integer", "description": "何日前までさかのぼるか（既定 90）"},
         },
         ["keywords"],
+    ),
+    # ---- チャンネル ----
+    _fn(
+        "list_channels",
+        "このサーバーで、bot と話している本人の両方が読めるチャンネルの一覧を取得する（記録している発言の数と、最後の発言の日時つき）。"
+        "「○○チャンネルでは」と言われて、どのチャンネルか確かめるときに使う。",
+        {},
+        [],
+    ),
+    _fn(
+        "read_channel",
+        "指定したチャンネルの発言を Discord から読む（古い順）。最近のやり取りを確かめるときに使う。"
+        f"一度に読めるのは {READ_CHANNEL_MAX} 件まで。それより多くを読んでまとめる・洗い出すときは analyze_channel を使う。",
+        {
+            "channel": {"type": "string", "description": "チャンネル名、#名前、またはチャンネルの ID。省略すると今のチャンネル"},
+            "days": {"type": "integer", "description": "何日前からの発言を読むか。省略すると期間を区切らない"},
+            "limit": {"type": "integer", "description": f"読む発言の数（新しい方から。既定100、最大{READ_CHANNEL_MAX}）"},
+            "keyword": {"type": "string", "description": "この語を含む発言だけにする"},
+        },
+        [],
+    ),
+    _fn(
+        "analyze_channel",
+        "チャンネルのやり取りを大量に（既定で新しい方から3000件、最大10000件）読み、指示に合う内容を抜き出してまとめる。"
+        "「このチャンネルのやり取りを全部見て〜を洗い出して」「この1年で話題になった〜をまとめて」のように、"
+        "read_channel では読みきれない量を扱うときに使う。中では発言を区切って別の AI に読ませ、結果をまとめて返す（時間がかかる）。"
+        "結果には誰がいつ言ったかが付く。抜き出した内容は発言者の意見であり、事実の確認は別の関数で行う。",
+        {
+            "channel": {"type": "string", "description": "チャンネル名、#名前、またはチャンネルの ID。省略すると今のチャンネル"},
+            "instruction": {"type": "string", "description": "何を抜き出すか。具体的に書く（例: 優待クロスの話に出た銘柄を、銘柄名・コード・誰が・何と言ったか・日付つきで全て抜き出す）"},
+            "days": {"type": "integer", "description": "何日前からを読むか。省略すると期間を区切らない（「全て」ならこれ）"},
+            "max_messages": {"type": "integer", "description": f"読む発言の最大数（新しい方から。既定{ANALYZE_DEFAULT_MESSAGES}、最大{ANALYZE_MAX_MESSAGES}）"},
+        },
+        ["instruction"],
+    ),
+    # ---- スキル ----
+    _fn(
+        "read_skill",
+        "スキル（決まった作業の手順書）の本文を読む。システムの指示の「スキル」に並んでいる作業を頼まれたら、まずこれで手順を読んでから、その手順に従う。",
+        {"name": {"type": "string", "description": "スキルの名前"}},
+        ["name"],
     ),
     _fn("list_reminders", "このサーバーで有効なリマインダーと定期投稿の一覧を取得する。", {}, []),
     _fn(
@@ -451,6 +512,8 @@ class ToolRunner:
         self.api_key = api_key
         self.store = store
         self.market = MarketData(store, store.tz)
+        self.channels: ChannelSource | None = None  # main.py が設定する（Discord のチャンネルを読む口）
+        self.llm: DeepSeek | None = None  # llm.py が設定する（analyze_channel で発言を読ませる）
         self._session: aiohttp.ClientSession | None = None
 
     async def session(self) -> aiohttp.ClientSession:
@@ -518,7 +581,12 @@ class ToolRunner:
     async def _t_search_messages(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         days = max(1, int(a.get("days") or 90))
         since = int(self.store.now().timestamp()) - days * 86400
-        found = self.store.search_messages(ctx.guild_id, [str(k) for k in a.get("keywords") or []], since=since)
+        found = self.store.search_messages(ctx.guild_id, [str(k) for k in a.get("keywords") or []], since=since, limit=60)
+        if self.channels is not None:
+            # 話している本人が読めないチャンネルの発言は見せない
+            readable = {c["id"] for c in await self.channels.readable_channels(ctx.guild_id, ctx.user_id)}
+            found = [m for m in found if m.channel_id in readable or m.channel_id == ctx.channel_id]
+        found = found[:20]
         return [
             {"when": self.store.fmt(m.created_at), "author": m.author_name, "channel_id": m.channel_id,
              "content": m.content[:500]}
@@ -744,6 +812,96 @@ class ToolRunner:
             cancel_benefit_reminders(self.store, ctx.guild_id, bid)
             reminders = schedule_benefit_reminders(self.store, ctx.guild_id, bid, fallback_channel=ctx.channel_id)
         return {"ok": True, "benefit": self._benefit_view(self.store.get_benefit(ctx.guild_id, bid)), "reminders": reminders}
+
+    # ---- チャンネル ----
+    async def _resolve_channel(self, ref: Any, ctx: ToolContext) -> dict[str, Any]:
+        """チャンネルの指定（名前・#名前・<#ID>・ID・省略）を、本人も読めるチャンネルにする。"""
+        if self.channels is None:
+            raise ValueError("この環境ではチャンネルを読めません")
+        chans = await self.channels.readable_channels(ctx.guild_id, ctx.user_id)
+        text = str(ref or "").strip()
+        if not text or text in {"this", "ここ", "このチャンネル", "今のチャンネル"}:
+            cid = ctx.channel_id
+        else:
+            m = re.fullmatch(r"<#(\d+)>|(\d{15,})", text)
+            cid = int(m.group(1) or m.group(2)) if m else None
+        if cid is not None:
+            found = next((c for c in chans if c["id"] == cid), None)
+            if found:
+                return found
+            raise ValueError("そのチャンネルは、bot か話している本人が読めません")
+        name = text.lstrip("#").lower()
+        exact = [c for c in chans if c["name"].lower() == name]
+        partial = exact or [c for c in chans if name in c["name"].lower()]
+        if len(partial) == 1:
+            return partial[0]
+        names = "、".join(c["name"] for c in (partial or chans)[:30])
+        raise ValueError(("候補が複数あります: " if partial else "そのチャンネルは見つかりません。読めるチャンネル: ") + names)
+
+    async def _t_list_channels(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        if self.channels is None:
+            raise ValueError("この環境ではチャンネルを読めません")
+        stats = self.store.channel_stats(ctx.guild_id)
+        out = []
+        for c in await self.channels.readable_channels(ctx.guild_id, ctx.user_id):
+            n, last = stats.get(c["id"], (0, None))
+            out.append({**c, "記録している発言": n, "最後の発言": self.store.fmt(last) if last else None,
+                        "今のチャンネル": c["id"] == ctx.channel_id or None})
+        return [{k: v for k, v in c.items() if v is not None} for c in out]
+
+    async def _history(self, channel: dict[str, Any], days: Any, limit: int) -> list[LoggedMessage]:
+        assert self.channels is not None
+        after = int(self.store.now().timestamp()) - int(days) * 86400 if days else None
+        msgs = await self.channels.history(channel["id"], after=after, limit=limit)
+        # 記録している発言は、画像の書き起こしを書き足した本文に差し替える
+        stored = self.store.message_contents([m.id for m in msgs])
+        for m in msgs:
+            if m.id in stored and len(stored[m.id]) > len(m.content):
+                m.content = stored[m.id]
+        return [m for m in msgs if m.content.strip()]
+
+    def _line(self, m: LoggedMessage, max_chars: int) -> str:
+        text = " / ".join(line for line in m.content.splitlines() if line.strip())
+        if len(text) > max_chars:
+            text = text[:max_chars] + "…"
+        who = f"{m.author_name}（bot）" if m.is_bot else m.author_name
+        return f"[{datetime.fromtimestamp(m.created_at, self.store.tz):%Y-%m-%d %H:%M}] {who}: {text}"
+
+    async def _t_read_channel(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        channel = await self._resolve_channel(a.get("channel"), ctx)
+        limit = max(1, min(int(a.get("limit") or 100), READ_CHANNEL_MAX))
+        keyword = str(a.get("keyword") or "").strip()
+        msgs = await self._history(channel, a.get("days"), READ_CHANNEL_MAX if keyword else limit)
+        if keyword:
+            msgs = [m for m in msgs if keyword.lower() in m.content.lower()][-limit:]
+        return {"channel": channel["name"], "件数": len(msgs), "発言": [self._line(m, 400) for m in msgs]}
+
+    async def _t_analyze_channel(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        if self.llm is None:
+            raise ValueError("この環境では使えません")
+        channel = await self._resolve_channel(a.get("channel"), ctx)
+        limit = max(1, min(int(a.get("max_messages") or ANALYZE_DEFAULT_MESSAGES), ANALYZE_MAX_MESSAGES))
+        msgs = await self._history(channel, a.get("days"), limit)
+        if not msgs:
+            return {"channel": channel["name"], "読んだ発言": 0, "抜き出した内容": "（発言がありません）"}
+        lines = [self._line(m, 800) for m in msgs]
+        result = await self.llm.analyze_lines(lines, str(a["instruction"]), channel_name=channel["name"])
+        out = {
+            "channel": channel["name"],
+            "読んだ期間": f"{self.store.fmt(msgs[0].created_at)} 〜 {self.store.fmt(msgs[-1].created_at)}",
+            "読んだ発言": len(msgs),
+            **result,
+        }
+        if len(msgs) >= limit:
+            out["注意"] = f"発言が多いため、新しい方から {limit} 件だけを読みました。それより前は読んでいません"
+        return out
+
+    # ---- スキル ----
+    async def _t_read_skill(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        skill = skills.get(str(a["name"]))
+        if skill is None:
+            raise ValueError("そのスキルはありません。使えるスキル: " + "、".join(s.name for s in skills.load_all()))
+        return {"name": skill.name, "手順": skill.body}
 
     # ---- 優待クロス ----
     def _cross_view(self, r: Any) -> dict[str, Any]:

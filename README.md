@@ -40,6 +40,7 @@ DeepSeek API を使って返事をする Discord bot。
 | 「12月の権利付最終日いつ？」 | `get_rights_calendar` |
 | 「今日の開示で優待関係あった？」「その開示の中身読んで」 | `list_disclosures`, `read_disclosure` |
 | 「9861 を監視して」「監視リスト見せて」 | `watch_stock`, `unwatch_stock`, `list_watchlist` |
+| 「#優待クロス雑談 の最近の話は？」「○○チャンネルのやり取りを全部見て、有力なクロス銘柄を洗い出して」 | `list_channels`, `read_channel`, `analyze_channel`, `read_skill` |
 | 「今年いちばん逆日歩が高かった銘柄は？」（専用の関数で答えられない集計） | `query_db` |
 
 コマンド:
@@ -75,6 +76,11 @@ DeepSeek API を使って返事をする Discord bot。
 | `market_calendar.py` | 東証の営業日と、権利付最終日・権利落ち日・逆日歩の日数の計算 |
 | `investjp_parse.py` | invest-jp.net の銘柄ページの分解（cross-trading-management-app のスクレイパーの `parse_html` を写したもの） |
 | `vision.py` | 添付画像の読み取り（Gemini） |
+| `skills/*.md` | スキル（決まった作業の手順書）。下の「スキル」 |
+| `skills.py` | スキルの読み込み |
+| `prompts/ANALYZE_MAP.md`, `prompts/ANALYZE_REDUCE.md` | `analyze_channel` で、区切った発言を読ませる指示と、結果をまとめる指示 |
+| `web.py` | ダッシュボード（下の「ダッシュボード」） |
+| `applog.py` | ダッシュボード用に、bot のログを DB にも残す |
 | `updater.py` | `/update` の中身（git で最新にして uv sync し、読み込めるか確かめる。失敗したら元に戻す） |
 | `deploy/oniya-bot.service` | ラズパイで常に動かすための systemd ユニットのひな形 |
 | `deploy/install_pi.sh` | ラズパイへの導入（uv、依存関係、.env、systemd ユニット） |
@@ -173,6 +179,25 @@ bot は読めるチャンネルの発言を全て `messages` テーブルに記�
 - 「現渡しした」「やめた」で `update_cross`（closed / cancelled）にすると、残りのリマインドを止める。
 - クロス中の銘柄に優待廃止・分割などの開示が出たら、監視銘柄と同じように本人に知らせる。
 
+## 他のチャンネルを読む
+
+- `list_channels` / `read_channel` / `analyze_channel` で、同じサーバーの他のチャンネルを読む。読めるのは **bot と、頼んだ本人の両方が読めるチャンネルだけ**（本人が見られないチャンネルの中身は渡さない）。`search_messages` の結果も同じように絞る。
+- `read_channel`: Discord から最近の発言を最大300件読む。
+- `analyze_channel`: 大量の発言（既定で新しい方から3000件、最大10000件）を読み、指示に合う内容を抜き出す。発言を約3万字ずつに区切って DeepSeek に別々に読ませ（同時に4つまで、thinking なし）、結果が長ければもう1回まとめさせる。数十秒〜数分かかる。
+- 発言は Discord から読み直す（記録の保存期間より前の発言も読める）。記録に画像の書き起こしがあれば、それを使う。
+
+## スキル
+
+決まった作業の手順書を `skills/<名前>.md` に置く。先頭の `---` の間に `name` / `description` / `when`（使う場面）を書き、その後に手順を書く。
+
+- システムの指示には、スキルの名前・説明・使う場面だけを並べる。頼まれた作業がスキルに当てはまると、DeepSeek が `read_skill` で手順を読み、その手順どおりに関数を使う（使わないスキルの本文で毎回のプロンプトを長くしないため）。
+- ファイルは呼ぶたびに読み直すので、書き換えると次の返事から反映される（ラズパイでは push して `/update`）。
+
+| スキル | 内容 |
+| --- | --- |
+| `cross-candidates` | チャンネルのやり取りから話題に出たクロス銘柄を抜き出し、`get_stock_info`・`estimate_gyakuhibu`・`list_disclosures` で裏付けて、有力な順に並べる |
+| `channel-digest` | チャンネルのやり取りを、話題・決まったこと・未解決のことにまとめる |
+
 ## 株のデータ
 
 DeepSeek にはデータをまとめて渡さず、関数で必要な分だけを取りに行かせる。日付・金額の計算は Python で行い、DeepSeek は結果を説明するだけにする。
@@ -219,8 +244,38 @@ journalctl -u oniya-bot -f       # ログを見る
 ```
 
 - データは `~/oniya-bot/data/oniya.db`（`DATA_DIR` で変えられる）。
-- コードを更新するときは、GitHub に push してから Discord で `/update` を使う。bot が別のプロセスで `git fetch` → 手元に変更がないことを確かめて早送りで更新 → `uv sync --frozen` → 新しいコードを読み込めるか確認、まで行い、成功したら bot が終了して systemd が新しいコードで起動し直す。途中で失敗したら元のコミットに戻し、bot は古いコードのまま動き続ける。
+- コードを更新するときは、GitHub に push してから Discord で `/update` を使う。bot が別のプロセスで `git fetch` → 手元に変更がないことを確かめて早送りで更新 → `uv sync --frozen` → 新しいコードを読み込めるか確認、まで行い、成功したら bot が終了して systemd が新しいコードで起動し直し、戻ったら `/update` を打ったチャンネルで「戻ったぞ」と知らせる（`data/restart.json` に書き残したメモを使う。15分より古いメモは使わない）。途中で失敗したら元のコミットに戻し、bot は古いコードのまま動き続ける。
 - ラズパイの上でファイルを直接書き換えていると、上書きしないよう `/update` は止まる（`git status` で確認する）。
+
+## ダッシュボード
+
+bot の様子を Web で見る（読み取り専用）。bot と同じプロセスで動き、`DASHBOARD_PORT` を設定すると `127.0.0.1:<port>` で待ち受ける。
+
+| ページ | 内容 |
+| --- | --- |
+| 概要 | ログイン状態、起動してからの時間、コードのコミット、モデル、DeepSeek の残高、今日の使用量、保存件数、最近の警告・エラー、次のリマインダー |
+| 使用量 | 日ごとのトークン数のグラフ、種類（返事・判定・要約・チャンネル分析・画像など）ごとの合計。`DEEPSEEK_PRICES` を設定すると金額の目安も出す |
+| ログ | bot のログ（INFO 以上を `APP_LOG_DAYS` 日分）。レベルで絞り込み、検索できる。例外の詳細は開いて見る |
+| データ | 優待クロス、取得した優待、リマインダー・定期投稿・タスク、監視銘柄、チャンネルの役割 |
+| スキル / プロンプト / 関数 | `skills/`・`prompts/`・人格のファイルの中身と、DeepSeek に渡している関数の一覧 |
+
+外からは Cloudflare Tunnel で開き、Cloudflare Access でログインした人だけに見せる。bot は Access が付ける JWT（`Cf-Access-Jwt-Assertion`）をチームの公開鍵で検証し、`CF_ACCESS_TEAM_DOMAIN` と `CF_ACCESS_AUD` が未設定なら全て拒否する（Access の設定を間違えて公開しても中身は見えない）。手元で試すときだけ `DASHBOARD_INSECURE=true`。
+
+### Cloudflare の設定（例: oniya.genchan-omega.dev）
+
+前提: ドメイン（genchan-omega.dev）が Cloudflare で管理されていること（ネームサーバーが Cloudflare）。
+
+1. **Access のアプリを先に作る**: Cloudflare の Zero Trust → Access → Applications → Add an application → Self-hosted。ドメインに `oniya.genchan-omega.dev`、ポリシーは Allow で、自分のメールアドレス（Include → Emails）だけを許可する。ログイン方法は One-time PIN（メールに届くコード）か Google。
+2. 作ったアプリの **Application Audience (AUD) Tag** と、チームのドメイン（`<チーム名>.cloudflareaccess.com`、Zero Trust の Settings → Custom Pages などに出る）を控える。
+3. **トンネルを作る**: Zero Trust → Networks → Tunnels → Create a tunnel → Cloudflared。名前は `raspi` など。表示された「Debian / arm64」のコマンドをラズパイで実行すると、cloudflared が入り、サービスとして常に動く。
+4. トンネルの **Public Hostname** に `oniya.genchan-omega.dev` を追加し、Service を `HTTP` / `localhost:8787` にする。
+5. ラズパイの `.env` に書いて、bot を再起動する（`/update restart:True`）。
+   ```
+   DASHBOARD_PORT=8787
+   CF_ACCESS_TEAM_DOMAIN=<チーム名>.cloudflareaccess.com
+   CF_ACCESS_AUD=<AUD Tag>
+   ```
+6. `https://oniya.genchan-omega.dev` を開き、Access のログイン画面 → ダッシュボードの順に出れば完了。
 
 ## データの保存先
 

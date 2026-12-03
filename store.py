@@ -205,6 +205,29 @@ CREATE TABLE IF NOT EXISTS rights_history (
     PRIMARY KEY (code, last_cum_date)
 );
 
+-- API の使用量（1回の呼び出しごと）。ダッシュボードで日ごとの量を見るのに使う
+CREATE TABLE IF NOT EXISTS usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    provider TEXT NOT NULL,            -- deepseek / gemini
+    kind TEXT NOT NULL,                -- reply（返事）/ judge（判定）/ summary / notes / checkin / benefits / task / analyze / vision など
+    model TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_usage_at ON usage (at);
+
+-- bot のログ（INFO 以上）。ダッシュボードで見る。APP_LOG_DAYS 日で消す
+CREATE TABLE IF NOT EXISTS app_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    level TEXT NOT NULL,
+    logger TEXT NOT NULL,
+    message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_app_logs_at ON app_logs (at);
+
 -- TDnet の適時開示
 CREATE TABLE IF NOT EXISTS disclosures (
     id TEXT PRIMARY KEY,               -- PDF のファイル名
@@ -485,6 +508,25 @@ class Store:
         )
         self.db.commit()
         return self.db.total_changes - before
+
+    def message_contents(self, ids: list[int]) -> dict[int, str]:
+        """記録している発言の本文（画像の書き起こしを書き足したもの）を ID で引く。"""
+        out: dict[int, str] = {}
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            rows = self.db.execute(
+                f"SELECT id, content FROM messages WHERE id IN ({','.join('?' * len(part))})", part
+            ).fetchall()
+            out.update({r["id"]: r["content"] for r in rows})
+        return out
+
+    def channel_stats(self, guild_id: int) -> dict[int, tuple[int, int]]:
+        """チャンネルごとの、記録している発言の数と最後の発言の時刻。"""
+        rows = self.db.execute(
+            "SELECT channel_id, COUNT(*) AS n, MAX(created_at) AS last FROM messages WHERE guild_id = ? GROUP BY channel_id",
+            (guild_id,),
+        ).fetchall()
+        return {r["channel_id"]: (r["n"], r["last"]) for r in rows}
 
     def edit_message(self, message_id: int, content: str) -> None:
         self.db.execute("UPDATE messages SET content = ? WHERE id = ?", (content, message_id))
@@ -825,6 +867,56 @@ class Store:
     def latest_disclosure_time(self) -> int | None:
         row = self.db.execute("SELECT MAX(published_at) AS t FROM disclosures").fetchone()
         return row["t"] if row else None
+
+    # ---- API の使用量 ----
+    def add_usage(self, provider: str, kind: str, model: str | None, input_tokens: int, cache_hit: int, output_tokens: int) -> None:
+        self.db.execute(
+            "INSERT INTO usage (at, provider, kind, model, input_tokens, cache_hit_tokens, output_tokens) VALUES (?,?,?,?,?,?,?)",
+            (int(time.time()), provider, kind, model, input_tokens, cache_hit, output_tokens),
+        )
+        self.db.commit()
+
+    def usage_by_day(self, days: int) -> list[sqlite3.Row]:
+        """日ごと・種類ごとの合計（日付は設定のタイムゾーン）。"""
+        since = int(time.time()) - days * 86400
+        offset = int(self.now().utcoffset().total_seconds())  # type: ignore[union-attr]
+        return self.db.execute(
+            "SELECT date(at + ?, 'unixepoch') AS day, provider, kind, COUNT(*) AS calls, SUM(input_tokens) AS input,"
+            " SUM(cache_hit_tokens) AS cache_hit, SUM(output_tokens) AS output FROM usage WHERE at >= ?"
+            " GROUP BY day, provider, kind ORDER BY day",
+            (offset, since),
+        ).fetchall()
+
+    def prune_usage(self, older_than: int) -> None:
+        self.db.execute("DELETE FROM usage WHERE at < ?", (older_than,))
+        self.db.commit()
+
+    # ---- bot のログ ----
+    def add_logs(self, records: list[tuple[float, str, str, str]]) -> None:
+        if records:
+            self.db.executemany("INSERT INTO app_logs (at, level, logger, message) VALUES (?,?,?,?)", records)
+            self.db.commit()
+
+    def list_logs(self, *, levels: tuple[str, ...] | None = None, query: str | None = None,
+                  before_id: int | None = None, limit: int = 200) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM app_logs WHERE 1 = 1"
+        args: list[Any] = []
+        if levels:
+            sql += f" AND level IN ({','.join('?' * len(levels))})"
+            args.extend(levels)
+        if query:
+            sql += " AND (message LIKE ? OR logger LIKE ?)"
+            args += [f"%{query}%"] * 2
+        if before_id:
+            sql += " AND id < ?"
+            args.append(before_id)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        return self.db.execute(sql, args).fetchall()
+
+    def prune_logs(self, older_than: float) -> None:
+        self.db.execute("DELETE FROM app_logs WHERE at < ?", (older_than,))
+        self.db.commit()
 
     # ---- 読み取り専用の SQL（DeepSeek の query_db から使う） ----
     # どのサーバーでも同じ内容の表は、そのまま読ませる

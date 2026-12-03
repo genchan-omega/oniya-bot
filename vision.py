@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import logging
+from collections.abc import Callable
 
 import aiohttp
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, OpenAIError
@@ -36,9 +37,13 @@ PROMPT = (
 
 
 class Vision:
-    def __init__(self, api_key: str | None, models: list[str] | None = None) -> None:
-        """models は先頭から順に試す。読めなければ次のモデルで読み直す。"""
+    def __init__(
+        self, api_key: str | None, models: list[str] | None = None,
+        on_usage: Callable[[str, int, int], None] | None = None,
+    ) -> None:
+        """models は先頭から順に試す。読めなければ次のモデルで読み直す。on_usage(モデル, 入力, 出力) は使用量の記録用。"""
         self.models = models or list(DEFAULT_MODELS)
+        self.on_usage = on_usage
         self.client = (
             AsyncOpenAI(api_key=api_key, base_url=GEMINI_BASE_URL, timeout=REQUEST_TIMEOUT, max_retries=0)
             if api_key else None
@@ -91,6 +96,11 @@ class Vision:
                 log.exception("画像の読み取りに失敗しました model=%s", model)
                 return None
             text = (res.choices[0].message.content or "").strip()
+            if self.on_usage and res.usage:
+                try:
+                    self.on_usage(model, res.usage.prompt_tokens or 0, res.usage.completion_tokens or 0)
+                except Exception:
+                    log.exception("使用量を記録できませんでした")
             log.info("画像を読み取りました model=%s images=%d chars=%d", model, len(parts) - 1, len(text))
             return text or None
         log.error("どのモデルでも画像を読み取れませんでした: %s", ", ".join(self.models))

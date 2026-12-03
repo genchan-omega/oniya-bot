@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import logging
@@ -13,6 +14,7 @@ from typing import Any
 
 from openai import APIStatusError, AsyncOpenAI
 
+import skills
 from prompts import PROMPTS_DIR, Profile, load
 from store import LoggedMessage, Store
 from tools import TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner
@@ -23,6 +25,9 @@ API_BASE = "https://api.deepseek.com"
 API_BETA_BASE = "https://api.deepseek.com/beta"  # 途中で止まった回答の続きを生成する機能（Chat Prefix Completion）用
 REPLY_PREVIEW_CHARS = 200  # 返信先の本文として表示する最大文字数
 LINE_MAX_CHARS = 1500  # 会話の1発言として渡す最大文字数
+ANALYZE_CHUNK_CHARS = 30000  # analyze_channel で1回に読ませる記録の文字数
+ANALYZE_CONCURRENCY = 4  # analyze_channel で同時に読ませる数
+ANALYZE_REDUCE_OVER = 14000  # 抜き出した結果の合計がこれを超えたら、もう1回まとめさせる
 
 
 @dataclass
@@ -30,7 +35,7 @@ class LLMConfig:
     model: str = "deepseek-flash"
     max_tokens: int = 16384
     max_continuations: int = 3
-    max_tool_rounds: int = 6
+    max_tool_rounds: int = 8
     thinking: bool = True  # 考えてから答えるモード。返事の要否の判定と要約では常にオフ
     web_search: bool = True
     fact_limit: int = 100  # システムの指示に入れる記憶の最大件数
@@ -145,6 +150,7 @@ class DeepSeek:
         self.cfg = cfg
         self.profile = profile
         self.tools = ToolRunner(api_key, store)
+        self.tools.llm = self
 
     @property
     def name(self) -> str:
@@ -179,8 +185,11 @@ class DeepSeek:
                 "例の中の事実（数値や出来事）は、実際の質問への答えに使わない。\n\n" + examples
             )
 
-        # 2. 道具の使い方
+        # 2. 道具の使い方とスキルの一覧
         parts.append(load(PROMPTS_DIR / "TOOLS.md", **values))
+        skill_list = skills.prompt_section()
+        if skill_list:
+            parts.append(skill_list)
         return "\n\n".join(parts)
 
     def server_prompt(self, ctx: ToolContext) -> str | None:
@@ -217,8 +226,22 @@ class DeepSeek:
             defs = [t for t in defs if t["function"]["name"] in names]
         return defs
 
+    def _record(self, kind: str, res: Any) -> None:
+        """使用量を DB に残す（ダッシュボード用）。失敗しても返事は止めない。"""
+        usage = getattr(res, "usage", None)
+        if usage is None:
+            return
+        try:
+            self.store.add_usage(
+                "deepseek", kind, getattr(res, "model", self.cfg.model), usage.prompt_tokens or 0,
+                getattr(usage, "prompt_cache_hit_tokens", 0) or 0, usage.completion_tokens or 0,
+            )
+        except Exception:
+            log.exception("使用量を記録できませんでした")
+
     async def _create(
-        self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None, beta: bool = False
+        self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None, beta: bool = False,
+        kind: str = "reply",
     ) -> Any:
         kwargs: dict[str, Any] = {}
         if tools:
@@ -232,6 +255,7 @@ class DeepSeek:
         )
         choice = res.choices[0]
         usage = res.usage
+        self._record(kind, res)
         log.info(
             "DeepSeek model=%s finish=%s input=%s (cache_hit=%s) output=%s tool_calls=%d",
             res.model, choice.finish_reason,
@@ -250,7 +274,9 @@ class DeepSeek:
         messages.append({"role": "user", "content": build_conversation(conversation, self.store, self.name)})
         return await self._complete(messages, ctx, self._tool_defs())
 
-    async def _complete(self, messages: list[dict[str, Any]], ctx: ToolContext, tools: list[dict[str, Any]]) -> str:
+    async def _complete(
+        self, messages: list[dict[str, Any]], ctx: ToolContext, tools: list[dict[str, Any]], *, kind: str = "reply"
+    ) -> str:
         """関数の呼び出しを繰り返して回答を作る。出力上限で止まった場合は続きを生成する。
 
         messages の最後はユーザーのメッセージ（会話や、実行する予定の内容）にする。
@@ -259,7 +285,7 @@ class DeepSeek:
         tool_log: list[str] = []  # 続きの生成で使う、関数の実行結果の記録
         choice = None
         for _ in range(self.cfg.max_tool_rounds):
-            choice = await self._create(messages, tools=tools)
+            choice = await self._create(messages, tools=tools, kind=kind)
             calls = choice.message.tool_calls or []
             if not calls:
                 break
@@ -271,13 +297,13 @@ class DeepSeek:
         else:
             # 関数の呼び出しが上限回数まで続いた場合は、関数なしで答えさせる
             log.warning("関数の呼び出しが %d 回続いたため、関数なしで答えさせます", self.cfg.max_tool_rounds)
-            choice = await self._create([*messages, {"role": "system", "content": FINAL_ANSWER_NOTE}], tools=None)
+            choice = await self._create([*messages, {"role": "system", "content": FINAL_ANSWER_NOTE}], tools=None, kind=kind)
 
         text = choice.message.content or ""
         if TOOL_MARKUP.search(text):
             # モデルが関数呼び出しを文字として書いてしまった場合は、関数なしでもう一度答えさせる
             log.warning("回答に関数呼び出しの記法が含まれていたため、答え直させます")
-            retry = await self._create([*messages, {"role": "system", "content": FINAL_ANSWER_NOTE}], tools=None)
+            retry = await self._create([*messages, {"role": "system", "content": FINAL_ANSWER_NOTE}], tools=None, kind=kind)
             text = strip_tool_markup(retry.message.content or "")
             choice = retry
             if not text:
@@ -292,7 +318,7 @@ class DeepSeek:
                 break
             try:
                 cont = await self._create(
-                    [*cont_base, {"role": "assistant", "content": text, "prefix": True}], tools=None, beta=True
+                    [*cont_base, {"role": "assistant", "content": text, "prefix": True}], tools=None, beta=True, kind=kind
                 )
             except APIStatusError as e:
                 log.warning("続きの生成に失敗しました (%s): %s", e.status_code, e.message)
@@ -321,6 +347,7 @@ class DeepSeek:
             response_format={"type": "json_object"},
             extra_body={"thinking": {"type": "disabled"}},
         )
+        self._record("judge", res)
         try:
             data = json.loads(res.choices[0].message.content or "{}")
         except json.JSONDecodeError:
@@ -339,10 +366,13 @@ class DeepSeek:
             max_tokens=400,
             extra_body={"thinking": {"type": "disabled"}},
         )
+        self._record("summary", res)
         text = (res.choices[0].message.content or "").strip()
         return None if not text or text.startswith("なし") else text
 
-    async def _plain(self, system: list[str], user: str, *, max_tokens: int, json_mode: bool = False) -> str:
+    async def _plain(
+        self, system: list[str], user: str, *, max_tokens: int, json_mode: bool = False, kind: str = "other"
+    ) -> str:
         """関数も thinking も使わない、短い生成。system は先頭から順にシステムの指示として送る。"""
         kwargs: dict[str, Any] = {"response_format": {"type": "json_object"}} if json_mode else {}
         res = await self.client.chat.completions.create(
@@ -352,13 +382,49 @@ class DeepSeek:
             extra_body={"thinking": {"type": "disabled"}},
             **kwargs,
         )
+        self._record(kind, res)
         usage = res.usage
         log.info(
-            "DeepSeek (plain) input=%s (cache_hit=%s) output=%s",
+            "DeepSeek (plain) kind=%s input=%s (cache_hit=%s) output=%s", kind,
             usage.prompt_tokens if usage else "?", getattr(usage, "prompt_cache_hit_tokens", "?"),
             usage.completion_tokens if usage else "?",
         )
         return (res.choices[0].message.content or "").strip()
+
+    # ---- チャンネルの分析 ----
+    async def analyze_lines(self, lines: list[str], instruction: str, *, channel_name: str) -> dict[str, Any]:
+        """チャンネルの発言（1行1発言）を区切って読ませ、指示に合う内容を抜き出してまとめる。"""
+        chunks: list[list[str]] = [[]]
+        size = 0
+        for line in lines:
+            if size + len(line) > ANALYZE_CHUNK_CHARS and chunks[-1]:
+                chunks.append([])
+                size = 0
+            chunks[-1].append(line)
+            size += len(line) + 1
+        sem = asyncio.Semaphore(ANALYZE_CONCURRENCY)
+
+        async def read(i: int, chunk: list[str]) -> str:
+            system = load(PROMPTS_DIR / "ANALYZE_MAP.md", channel=channel_name, instruction=instruction,
+                          part=f"{len(chunks)}個のうち{i + 1}個目")
+            async with sem:
+                try:
+                    out = await self._plain([system], "# 発言の記録（古い順）\n" + "\n".join(chunk),
+                                            max_tokens=3000, kind="analyze")
+                except APIStatusError as e:
+                    log.warning("analyze: 区切り %d を読めませんでした: %s", i + 1, e.message)
+                    return f"（{chunk[0][:18]}〜の区切りは読めませんでした）"
+            return "" if out.strip() in {"", "なし"} else out.strip()
+
+        parts = await asyncio.gather(*(read(i, c) for i, c in enumerate(chunks)))
+        found = [p for p in parts if p]
+        merged = "\n".join(found)
+        if len(found) > 1 and len(merged) > ANALYZE_REDUCE_OVER:
+            system = load(PROMPTS_DIR / "ANALYZE_REDUCE.md", channel=channel_name, instruction=instruction)
+            merged = await self._plain([system], "# 係たちの結果\n\n" + "\n\n".join(found), max_tokens=6000, kind="analyze")
+        log.info("analyze: channel=%s lines=%d chunks=%d found=%d chars=%d",
+                 channel_name, len(lines), len(chunks), len(found), len(merged))
+        return {"区切り": len(chunks), "抜き出した内容": merged or "（指示に合う内容は見つかりませんでした）"}
 
     # ---- 気にかけること ----
     async def checkin(
@@ -382,7 +448,7 @@ class DeepSeek:
             f"# 登録した後の、このチャンネルでの〈{name}〉の発言\n{lines}\n\n"
             f"# 現在の日時\n{now:%Y-%m-%d %H:%M}（{self.store.tz}）"
         )
-        text = strip_tool_markup(await self._plain(system, user, max_tokens=300))
+        text = strip_tool_markup(await self._plain(system, user, max_tokens=300, kind="checkin"))
         return None if not text or text.startswith("なし") else text
 
     # ---- 人物ノート ----
@@ -403,7 +469,7 @@ class DeepSeek:
             + format_transcript(session, self.store, self.name)
         )
         raw = await self._plain(
-            [load(PROMPTS_DIR / "NOTES.md", name=self.name)], user, max_tokens=1500, json_mode=True
+            [load(PROMPTS_DIR / "NOTES.md", name=self.name)], user, max_tokens=1500, json_mode=True, kind="notes"
         )
         try:
             data = json.loads(raw or "{}")
@@ -425,7 +491,7 @@ class DeepSeek:
         """「報告する場」の投稿から、取得した株主優待を読み取る。優待の報告でなければ空の一覧を返す。"""
         user = f"# 投稿（投稿日時: {posted_at}、投稿者: 〈{author}〉）\n{text}"
         raw = await self._plain(
-            [load(PROMPTS_DIR / "BENEFITS.md", name=self.name)], user, max_tokens=1500, json_mode=True
+            [load(PROMPTS_DIR / "BENEFITS.md", name=self.name)], user, max_tokens=1500, json_mode=True, kind="benefits"
         )
         try:
             data = json.loads(raw or "{}")
@@ -451,7 +517,7 @@ class DeepSeek:
                 f"# 現在の日時\n{now:%Y-%m-%d %H:%M}（{self.store.tz}）"
             ),
         })
-        text = (await self._complete(messages, ctx, self._tool_defs(TASK_TOOL_NAMES))).strip()
+        text = (await self._complete(messages, ctx, self._tool_defs(TASK_TOOL_NAMES), kind="task")).strip()
         # メンションは bot が付けるので、モデルが書いた「<@名前>」のような偽のメンションは取り除く
         text = re.sub(r"<@!?[^\d>][^>]*>\s*", "", text).strip()
         return None if text in {"", "なし", "(空の応答)"} else text

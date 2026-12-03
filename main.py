@@ -35,7 +35,9 @@ from store import LoggedMessage, Rule, Store
 from market import ALERT_TAGS, normalize_code
 from tools import ToolContext, schedule_benefit_reminders
 from vision import IMAGE_TYPES, Vision
+import applog
 import updater
+import web
 
 load_dotenv()
 
@@ -71,6 +73,9 @@ LOG_RETENTION_DAYS = int(os.getenv("LOG_RETENTION_DAYS", "180"))  # 発言の記
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Tokyo"))
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 # /update を使える人の Discord のユーザー ID（カンマ区切り）。アプリの持ち主は書かなくても使える
+RESTART_NOTE = DATA_DIR / "restart.json"  # /update で再起動する前に書き残すメモ
+APP_LOG_DAYS = int(os.getenv("APP_LOG_DAYS", "14"))  # ダッシュボード用に DB に残す bot のログの日数
+USAGE_DAYS = int(os.getenv("USAGE_DAYS", "400"))  # API の使用量の記録を残す日数
 ADMIN_USER_IDS = {int(x) for x in os.getenv("ADMIN_USER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 PROFILE = os.getenv("PROFILE", "oniya")
 
@@ -152,6 +157,62 @@ intents = discord.Intents.default()
 intents.message_content = True  # Developer Portal で Message Content Intent をオンにする必要がある
 
 
+class DiscordChannels:
+    """tools.ChannelSource の実装。bot と、頼んだ本人の両方が読めるチャンネルだけを扱う。"""
+
+    MEMBER_CACHE_SEC = 300
+
+    def __init__(self, bot: "OniyaBot") -> None:
+        self.bot = bot
+        self.members: dict[tuple[int, int], tuple[float, discord.Member]] = {}
+
+    async def _member(self, guild: discord.Guild, user_id: int) -> discord.Member | None:
+        hit = self.members.get((guild.id, user_id))
+        if hit and time.monotonic() - hit[0] < self.MEMBER_CACHE_SEC:
+            return hit[1]
+        member = guild.get_member(user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(user_id)
+            except discord.DiscordException:
+                return None
+        self.members[(guild.id, user_id)] = (time.monotonic(), member)
+        return member
+
+    async def readable_channels(self, guild_id: int, user_id: int) -> list[dict]:
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            return []
+        member = await self._member(guild, user_id)
+        if member is None:
+            return []
+        out = []
+        for ch in [*guild.text_channels, *guild.threads]:
+            mine, theirs = ch.permissions_for(guild.me), ch.permissions_for(member)
+            if mine.view_channel and mine.read_message_history and theirs.view_channel and theirs.read_message_history:
+                parent = getattr(ch, "parent", None)
+                category = getattr(ch, "category", None) or getattr(parent, "category", None)
+                out.append({
+                    "id": ch.id,
+                    "name": f"{parent.name}/{ch.name}" if isinstance(ch, discord.Thread) and parent else ch.name,
+                    "category": category.name if category else None,
+                    "type": "thread" if isinstance(ch, discord.Thread) else "text",
+                })
+        return out
+
+    async def history(self, channel_id: int, *, after: int | None, limit: int) -> list[LoggedMessage]:
+        channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+        after_dt = datetime.fromtimestamp(after, tz=TZ) if after else None
+        types = (discord.MessageType.default, discord.MessageType.reply)
+        msgs = [
+            self.bot.to_logged(m)
+            async for m in channel.history(limit=limit, after=after_dt, oldest_first=False)  # type: ignore[union-attr]
+            if m.type in types
+        ]
+        msgs.reverse()
+        return msgs
+
+
 class OniyaBot(discord.Client):
     def __init__(self, deepseek: DeepSeek, store: Store, vision: Vision) -> None:
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions(everyone=True, roles=True))
@@ -163,6 +224,9 @@ class OniyaBot(discord.Client):
         self.channels: dict[int, ChannelState] = {}
         self.backfilled: set[int] = set()  # 起動後に過去の発言を読み込んだチャンネル
         self.running_tasks: set[asyncio.Task] = set()  # 実行中のタスク（schedule_task で登録した予定）
+        self.started_at = time.time()
+        self.deepseek.tools.channels = DiscordChannels(self)
+        self.web: web.Dashboard | None = None
         self.update_lock = asyncio.Lock()  # /update を同時に2つ動かさない
         self.restart_requested = False  # /update で更新したら、終了後に起動し直す
 
@@ -184,8 +248,14 @@ class OniyaBot(discord.Client):
         # Discord のアプリに反映されないときは、ここに出たコマンド名と見比べる（アプリは Ctrl+R / Cmd+R で再読み込み）
         log.info("スラッシュコマンドを登録しました: %s", ", ".join("/" + c.name for c in synced))
         self.scheduler.start()
+        if web.ENABLED:
+            self.web = web.Dashboard(self)
+            await self.web.start()
 
     async def close(self) -> None:
+        if self.web is not None:
+            await self.web.stop()
+        applog.handler.flush_to(self.store)
         await self.deepseek.tools.close()
         await super().close()
 
@@ -255,6 +325,24 @@ class OniyaBot(discord.Client):
     def newer_human_message(self, channel_id: int, message_id: int) -> bool:
         """この発言より後に、人の発言が来ているか。"""
         return any(m.id > message_id and not m.is_bot for m in self.store.recent_messages(channel_id, 10))
+
+    async def announce_back(self, note: dict) -> None:
+        try:
+            channel = self.get_channel(int(note["channel_id"])) or await self.fetch_channel(int(note["channel_id"]))
+        except (discord.DiscordException, KeyError, ValueError):
+            log.warning("再起動の知らせを送るチャンネルが見つかりません: %s", note)
+            return
+        if not self.can_speak(channel):  # type: ignore[arg-type]
+            return
+        took = max(0, int(time.time()) - int(note.get("at", 0)))
+        if note.get("old") and note.get("new") and note["old"] != note["new"]:
+            text = f"戻ったぞ。`{note['old']}` → `{note['new']}` で動いてる（再起動に{took}秒）"
+        else:
+            text = f"再起動して戻ったぞ（{took}秒）"
+        try:
+            await channel.send(text)  # type: ignore[union-attr]
+        except discord.DiscordException:
+            log.exception("再起動の知らせを送れませんでした")
 
     def can_speak(self, channel: discord.abc.Messageable) -> bool:
         """そのチャンネルに bot が発言できるか（権限のないチャンネルでは返事の判定もしない）。"""
@@ -394,6 +482,7 @@ class OniyaBot(discord.Client):
     @tasks.loop(seconds=30)
     async def scheduler(self) -> None:
         now_ts = int(time.time())
+        applog.handler.flush_to(self.store)  # ためておいたログを DB に書く（ダッシュボード用）
         # リマインダー・定期投稿
         for row in self.store.due_reminders(now_ts):
             if row["mode"] == "task":
@@ -568,6 +657,8 @@ class OniyaBot(discord.Client):
         removed = self.store.prune_messages(int(time.time()) - LOG_RETENTION_DAYS * 86400)
         if removed:
             log.info("古い発言の記録を %d 件削除しました", removed)
+        self.store.prune_logs(time.time() - APP_LOG_DAYS * 86400)
+        self.store.prune_usage(int(time.time()) - USAGE_DAYS * 86400)
 
     @scheduler.before_loop
     async def before_scheduler(self) -> None:
@@ -592,6 +683,10 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
             "ログインしました: %s (id=%s) model=%s profile=%s",
             bot.user, bot.user.id if bot.user else "?", deepseek.cfg.model, deepseek.name,
         )
+        # /update で再起動したなら、/update を打ったチャンネルで戻ってきたことを知らせる
+        note = updater.pop_restart_note(RESTART_NOTE)
+        if note:
+            await bot.announce_back(note)
 
     @bot.event
     async def on_message(message: discord.Message) -> None:
@@ -772,11 +867,13 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
                 lines.append(f"```\n{result.output}\n```")
             restarting = result.ok and (result.changed or restart)
             if restarting:
-                lines.append("再起動します。10〜30秒ほどで戻ります。")
+                lines.append("再起動します。戻ったらこのチャンネルで知らせます。")
             log.info("/update by %s: %s %s→%s", interaction.user, result.message, result.old, result.new)
             for chunk in split_message("\n".join(lines)):
                 await interaction.followup.send(chunk, ephemeral=True)
             if restarting:
+                updater.save_restart_note(RESTART_NOTE, channel_id=interaction.channel_id,
+                                          old=result.old, new=result.new or result.old)
                 bot.restart_requested = True
                 await bot.close()
 
@@ -785,6 +882,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger().addHandler(applog.handler)  # ダッシュボードで見るために DB にも残す
     token = _require_env("DISCORD_TOKEN")
     api_key = _require_env("DEEPSEEK_API_KEY")
     store = Store(DATA_DIR / "oniya.db", TZ)
@@ -793,7 +891,10 @@ def main() -> None:
     log.info("保存されている件数: %s", ", ".join(f"{k} {v}" for k, v in store.counts().items()))
     deepseek = DeepSeek(api_key, store, load_llm_config(), load_profile(PROFILE))
     models = [m.strip() for m in os.getenv("GEMINI_MODELS", "").split(",") if m.strip()]
-    vision = Vision(os.getenv("GEMINI_API_KEY") or None, models or None)
+    vision = Vision(
+        os.getenv("GEMINI_API_KEY") or None, models or None,
+        on_usage=lambda model, i, o: store.add_usage("gemini", "vision", model, i, 0, o),
+    )
     log.info("画像の読み取り: %s", f"オン（{vision.model}）" if vision.enabled else "オフ（GEMINI_API_KEY が未設定）")
     bot = create_bot(deepseek, store, vision)
     bot.run(token, log_handler=None)
