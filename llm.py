@@ -36,6 +36,7 @@ class LLMConfig:
     max_tokens: int = 16384
     max_continuations: int = 3
     max_tool_rounds: int = 8
+    reply_max_chars: int = 1800  # 返事の最大文字数。超えた分は打ち切る（0 なら打ち切らない）
     thinking: bool = True  # 考えてから答えるモード。返事の要否の判定と要約では常にオフ
     web_search: bool = True
     fact_limit: int = 100  # システムの指示に入れる記憶の最大件数
@@ -49,6 +50,23 @@ FINAL_ANSWER_NOTE = (
     "これ以上、関数は使えません。ここまでに得た情報だけで、質問に答えてください。"
     "分からなかった部分は、分からなかったと一言で書いてください。関数呼び出しの記法は書かないでください。"
 )
+
+
+CUT_NOTE = "\n\n（長くなったので、ここで切りました。続きが必要なら「続き」と言ってください）"
+SENTENCE_END = re.compile(r"[。！？!?\n]")
+
+
+def clip_reply(text: str, limit: int) -> str:
+    """返事が limit 字を超えたら、文の終わり（。！？や改行）で打ち切り、切ったことを書き添える。"""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = text[: limit - len(CUT_NOTE)]
+    ends = [m.end() for m in SENTENCE_END.finditer(head)]
+    cut = ends[-1] if ends and ends[-1] > len(head) * 0.6 else len(head)  # 文の終わりが前すぎるときは字数で切る
+    head = head[:cut].rstrip()
+    if head.count("```") % 2:  # コードの枠の途中で切ったら閉じる
+        head += "\n```"
+    return head + CUT_NOTE
 
 
 URL_RE = re.compile(r"https?://[^\s\"'<>\\）)」』]+")
@@ -170,7 +188,8 @@ class DeepSeek:
           4. 会話の履歴（ユーザーのメッセージ）: 後ろに伸びる。上限を超えたら一度に減らす（history_window()）
           5. 現在の日時と返事をする発言（ユーザーのメッセージの最後）: 毎回変わる
         """
-        values = {"name": self.name, "model": self.cfg.model}
+        values = {"name": self.name, "model": self.cfg.model,
+                  "max_chars": str(self.cfg.reply_max_chars) if self.cfg.reply_max_chars > 0 else "2000"}
 
         # 1. 人格と口調
         parts = [load(PROMPTS_DIR / "RULES.md", **values)]
@@ -316,6 +335,8 @@ class DeepSeek:
         for _ in range(self.cfg.max_continuations):
             if finish != "length":
                 break
+            if self.cfg.reply_max_chars > 0 and len(text) >= self.cfg.reply_max_chars:
+                break  # どうせ打ち切るので、続きは生成しない（トークンのむだ）
             try:
                 cont = await self._create(
                     [*cont_base, {"role": "assistant", "content": text, "prefix": True}], tools=None, beta=True, kind=kind
@@ -325,12 +346,15 @@ class DeepSeek:
                 break
             text += cont.message.content or ""
             finish = cont.finish_reason
-        if finish == "length":
+        if finish == "length" and not (self.cfg.reply_max_chars > 0 and len(text) >= self.cfg.reply_max_chars):
             text += "\n\n（出力できる文字数の上限に達したため、ここで終わっています）"
         text, removed = filter_sources(text, "\n".join(tool_log) + "\n" + messages[len(base) - 1]["content"])
         if removed:
             log.warning("検索結果にない参考リンクを %d 件取り除きました", removed)
-        return text.strip() or "(空の応答)"
+        clipped = clip_reply(text.strip(), self.cfg.reply_max_chars)
+        if clipped != text.strip():
+            log.info("返事が長すぎるため打ち切りました: %d字 → %d字", len(text.strip()), len(clipped))
+        return clipped or "(空の応答)"
 
     async def should_reply(self, conversation: list[LoggedMessage], *, proactive: bool = False) -> tuple[bool, bool]:
         """メンションされていない最後の発言に返事をすべきかを判定する。(reply, end) を返す。
