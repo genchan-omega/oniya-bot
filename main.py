@@ -248,7 +248,7 @@ class OniyaBot(discord.Client):
         # Discord のアプリに反映されないときは、ここに出たコマンド名と見比べる（アプリは Ctrl+R / Cmd+R で再読み込み）
         log.info("スラッシュコマンドを登録しました: %s", ", ".join("/" + c.name for c in synced))
         self.scheduler.start()
-        if web.ENABLED:
+        if web.enabled():
             self.web = web.Dashboard(self)
             await self.web.start()
 

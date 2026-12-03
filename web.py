@@ -37,15 +37,27 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("oniya-bot.web")
 
-PORT = os.getenv("DASHBOARD_PORT", "").strip()
-ENABLED = bool(PORT)
-HOST = os.getenv("DASHBOARD_HOST", "127.0.0.1")
-TEAM_DOMAIN = os.getenv("CF_ACCESS_TEAM_DOMAIN", "").strip().removeprefix("https://").rstrip("/")
-AUD = os.getenv("CF_ACCESS_AUD", "").strip()
-INSECURE = os.getenv("DASHBOARD_INSECURE", "").strip().lower() in {"1", "true", "yes", "on"}
-# DeepSeek の料金（100万トークンあたり。入力(キャッシュなし),入力(キャッシュあり),出力）。設定すれば金額の目安を出す
-PRICES = os.getenv("DEEPSEEK_PRICES", "").strip()
-PRICE_CURRENCY = os.getenv("DEEPSEEK_PRICE_CURRENCY", "USD")
+
+
+class Settings:
+    """ダッシュボードの設定。.env は main.py が import の後で読み込むので、使うときに読む（import の時点では読まない）。"""
+
+    def __init__(self) -> None:
+        self.port = os.getenv("DASHBOARD_PORT", "").strip()
+        self.host = os.getenv("DASHBOARD_HOST", "127.0.0.1")
+        self.team_domain = os.getenv("CF_ACCESS_TEAM_DOMAIN", "").strip().removeprefix("https://").rstrip("/")
+        self.aud = os.getenv("CF_ACCESS_AUD", "").strip()
+        self.insecure = os.getenv("DASHBOARD_INSECURE", "").strip().lower() in {"1", "true", "yes", "on"}
+        # DeepSeek の料金（100万トークンあたり。入力(キャッシュなし),入力(キャッシュあり),出力）。設定すれば金額の目安を出す
+        self.prices = os.getenv("DEEPSEEK_PRICES", "").strip()
+        self.price_currency = os.getenv("DEEPSEEK_PRICE_CURRENCY", "USD")
+        self.log_days = os.getenv("APP_LOG_DAYS", "14")
+
+
+def enabled() -> bool:
+    return bool(os.getenv("DASHBOARD_PORT", "").strip())
+
+
 ROOT = Path(__file__).resolve().parent
 
 KIND_NAMES = {
@@ -63,9 +75,9 @@ def _git_commit() -> str:
         return "?"
 
 
-def _prices() -> tuple[float, float, float] | None:
+def _prices(text: str) -> tuple[float, float, float] | None:
     try:
-        miss, hit, out = (float(x) for x in PRICES.split(","))
+        miss, hit, out = (float(x) for x in text.split(","))
         return miss, hit, out
     except ValueError:
         return None
@@ -83,9 +95,10 @@ class Dashboard:
     def __init__(self, bot: OniyaBot) -> None:
         self.bot = bot
         self.store = bot.store
+        self.cfg = cfg = Settings()
         self.commit = _git_commit()
         self.runner: web.AppRunner | None = None
-        self.jwks = jwt.PyJWKClient(f"https://{TEAM_DOMAIN}/cdn-cgi/access/certs", lifespan=3600) if TEAM_DOMAIN else None
+        self.jwks = jwt.PyJWKClient(f"https://{cfg.team_domain}/cdn-cgi/access/certs", lifespan=3600) if cfg.team_domain else None
         self.balance: tuple[float, Any] = (0.0, None)
         app = web.Application(middlewares=[self.auth])
         app.add_routes([
@@ -100,12 +113,13 @@ class Dashboard:
         self.app = app
 
     async def start(self) -> None:
-        if not (TEAM_DOMAIN and AUD) and not INSECURE:
+        cfg = self.cfg
+        if not (cfg.team_domain and cfg.aud) and not cfg.insecure:
             log.warning("ダッシュボード: CF_ACCESS_TEAM_DOMAIN と CF_ACCESS_AUD が未設定のため、全てのアクセスを拒否します")
         self.runner = web.AppRunner(self.app, access_log=None)
         await self.runner.setup()
-        await web.TCPSite(self.runner, HOST, int(PORT)).start()
-        log.info("ダッシュボード: http://%s:%s で待ち受けています", HOST, PORT)
+        await web.TCPSite(self.runner, cfg.host, int(cfg.port)).start()
+        log.info("ダッシュボード: http://%s:%s で待ち受けています", cfg.host, cfg.port)
 
     async def stop(self) -> None:
         if self.runner is not None:
@@ -114,17 +128,19 @@ class Dashboard:
     # ---- 認証 ----
     @web.middleware
     async def auth(self, request: web.Request, handler: Any) -> web.StreamResponse:
-        if INSECURE:
+        cfg = self.cfg
+        if cfg.insecure:
             request["email"] = "（認証なし）"
             return await handler(request)
-        if not (self.jwks and AUD):
+        if not (self.jwks and cfg.aud):
             return web.Response(status=503, text="ダッシュボードの認証（Cloudflare Access）が設定されていません")
         token = request.headers.get("Cf-Access-Jwt-Assertion") or request.cookies.get("CF_Authorization")
         if not token:
             return web.Response(status=401, text="Cloudflare Access を通してアクセスしてください")
         try:
             key = await asyncio.to_thread(self.jwks.get_signing_key_from_jwt, token)
-            claims = jwt.decode(token, key.key, algorithms=["RS256"], audience=AUD, issuer=f"https://{TEAM_DOMAIN}")
+            claims = jwt.decode(token, key.key, algorithms=["RS256"], audience=cfg.aud,
+                                issuer=f"https://{cfg.team_domain}")
         except Exception as e:  # 期限切れ・署名違い・鍵を取れないなど
             log.warning("ダッシュボード: 認証に失敗しました: %s", type(e).__name__)
             return web.Response(status=403, text="認証に失敗しました")
@@ -224,14 +240,14 @@ class Dashboard:
                 d[key] += r[key] or 0
                 k[key] += r[key] or 0
             d[r["provider"]] += (r["input"] or 0) + (r["output"] or 0)
-        prices = _prices()
+        prices = _prices(self.cfg.prices)
 
         def cost(v: dict[str, int]) -> str:
             if not prices:
                 return ""
             miss, hit, out = prices
             c = ((v["input"] - v["cache_hit"]) * miss + v["cache_hit"] * hit + v["output"] * out) / 1_000_000
-            return f"{c:,.3f} {PRICE_CURRENCY}"
+            return f"{c:,.3f} {self.cfg.price_currency}"
 
         peak = max((d["input"] + d["output"] for d in by_day.values()), default=0) or 1
         bars = "".join(
@@ -292,7 +308,7 @@ class Dashboard:
         body = f"""<form class=tabs method=get>{filters}
 <input type=hidden name=level value="{esc(level)}"><input name=q value="{esc(q)}" placeholder="ログを検索"><button>検索</button></form>
 <section class=card>{self.log_table(rows) if rows else "<p class=muted>該当するログはありません</p>"}{older}</section>
-<p class=muted>INFO 以上のログを {os.getenv("APP_LOG_DAYS", "14")} 日分残しています（最大30秒遅れて表示されます）。</p>"""
+<p class=muted>INFO 以上のログを {self.cfg.log_days} 日分残しています（最大30秒遅れて表示されます）。</p>"""
         return self.page(request, "ログ", body)
 
     # ---- スキル・プロンプト・関数 ----
