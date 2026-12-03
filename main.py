@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -74,6 +75,8 @@ TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Tokyo"))
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 # /update を使える人の Discord のユーザー ID（カンマ区切り）。アプリの持ち主は書かなくても使える
 RESTART_NOTE = DATA_DIR / "restart.json"  # /update で再起動する前に書き残すメモ
+IMAGE_CONCURRENCY = 3  # チャンネルを読むときに、同時に読む画像の数
+IMAGE_MAX_FAILURES = 6  # 画像の読み取りがこの回数続けて失敗したら、残りは読まない（Gemini の回数制限など）
 APP_LOG_DAYS = int(os.getenv("APP_LOG_DAYS", "14"))  # ダッシュボード用に DB に残す bot のログの日数
 USAGE_DAYS = int(os.getenv("USAGE_DAYS", "400"))  # API の使用量の記録を残す日数
 ADMIN_USER_IDS = {int(x) for x in os.getenv("ADMIN_USER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
@@ -157,6 +160,14 @@ intents = discord.Intents.default()
 intents.message_content = True  # Developer Portal で Message Content Intent をオンにする必要がある
 
 
+def image_list(message: discord.Message) -> list[tuple[str, str]]:
+    """発言に付いた画像の (URL, MIME タイプ)。"""
+    return [
+        (a.url, (a.content_type or "").split(";")[0]) for a in message.attachments
+        if (a.content_type or "").split(";")[0] in IMAGE_TYPES
+    ]
+
+
 class DiscordChannels:
     """tools.ChannelSource の実装。bot と、頼んだ本人の両方が読めるチャンネルだけを扱う。"""
 
@@ -200,17 +211,36 @@ class DiscordChannels:
                 })
         return out
 
-    async def history(self, channel_id: int, *, after: int | None, limit: int) -> list[LoggedMessage]:
+    async def history(
+        self, channel_id: int, *, after: int | None, limit: int, image_budget: int = 0,
+    ) -> tuple[list[LoggedMessage], dict[str, int]]:
+        """発言を古い順に返す。画像付きの発言は書き起こしを本文に足す（未読の画像は image_budget 件まで読む）。"""
         channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
         after_dt = datetime.fromtimestamp(after, tz=TZ) if after else None
         types = (discord.MessageType.default, discord.MessageType.reply)
-        msgs = [
-            self.bot.to_logged(m)
-            async for m in channel.history(limit=limit, after=after_dt, oldest_first=False)  # type: ignore[union-attr]
+        raw = [
+            m async for m in channel.history(limit=limit, after=after_dt, oldest_first=False)  # type: ignore[union-attr]
             if m.type in types
         ]
-        msgs.reverse()
-        return msgs
+        raw.reverse()
+        images = {m.id: image_list(m) for m in raw}
+        images = {k: v for k, v in images.items() if v}
+        known = self.bot.store.image_texts(list(images))
+        todo = [mid for mid in images if mid not in known] if self.bot.vision.enabled else []
+        stats = {"画像付きの発言": len(images), "読み取り済み": len(known), "今回読んだ": 0}
+        if todo and image_budget > 0:
+            got = await self.bot.read_image_batch({mid: images[mid] for mid in todo[-image_budget:]}, channel_id)
+            known.update(got)
+            stats["今回読んだ"] = len(got)
+            stats["読み取り済み"] = len(known)
+        stats["未読"] = len(images) - len(known)
+        msgs = []
+        for m in raw:
+            item = self.bot.to_logged(m)
+            if m.id in known and "[画像の内容]" not in item.content:
+                item.content = (item.content + "\n[画像の内容]\n" + known[m.id]).strip()
+            msgs.append(item)
+        return msgs, stats
 
 
 class OniyaBot(discord.Client):
@@ -356,13 +386,16 @@ class OniyaBot(discord.Client):
         """添付画像を読み取り、書き起こしを発言の記録に書き足す。読み取れなければ None。"""
         if message.id in self.image_text:
             return self.image_text[message.id]
-        images = [
-            (a.url, (a.content_type or "").split(";")[0]) for a in message.attachments
-            if (a.content_type or "").split(";")[0] in IMAGE_TYPES
-        ]
-        if not images or not self.vision.enabled:
+        images = image_list(message)
+        if not images:
             return None
-        text = await self.vision.describe(images)
+        text = self.store.image_texts([message.id]).get(message.id)  # 前に読んだもの（チャンネルの分析などで）
+        if text is None:
+            if not self.vision.enabled:
+                return None
+            text = await self.vision.describe(images)
+            if text:
+                self.store.save_image_text(message.id, message.channel.id, text)
         self.image_text[message.id] = text
         if len(self.image_text) > 500:
             self.image_text.pop(next(iter(self.image_text)))
@@ -370,22 +403,49 @@ class OniyaBot(discord.Client):
             self.store.append_message_content(message.id, "[画像の内容]\n" + text)
         return text
 
+    async def read_image_batch(self, items: dict[int, list[tuple[str, str]]], channel_id: int) -> dict[int, str]:
+        """まだ読んでいない画像をまとめて読む（同時に IMAGE_CONCURRENCY 件まで）。続けて失敗したら（回数制限など）止める。"""
+        out: dict[int, str] = {}
+        sem = asyncio.Semaphore(IMAGE_CONCURRENCY)
+        failures = 0
+
+        async def one(mid: int, images: list[tuple[str, str]]) -> None:
+            nonlocal failures
+            async with sem:
+                if failures >= IMAGE_MAX_FAILURES:
+                    return
+                text = await self.vision.describe(images)
+            if text:
+                failures = 0
+                self.store.save_image_text(mid, channel_id, text)
+                out[mid] = text
+            else:
+                failures += 1
+
+        await asyncio.gather(*(one(mid, imgs) for mid, imgs in items.items()))
+        log.info("画像をまとめて読みました channel=%s 対象=%d 読めた=%d", channel_id, len(items), len(out))
+        return out
+
     async def ingest_benefit_report(self, message: discord.Message) -> None:
-        """「報告する場」の投稿から取得した優待を読み取って登録し、期限前のリマインダーを作る。"""
+        """「報告する場」の投稿から、取得した優待とクロスの出来事（建てた・予定・現渡し）を読み取って記録する。
+
+        優待は期限前に、クロスは権利付最終日・権利落ち日にリマインドする。
+        """
         if not message.guild or self.store.benefits_from_message(message.id):
             return
         text = message_text(message)
         images = await self.read_images(message)
         if images:
             text += "\n[画像の内容]\n" + images
+        posted_at = self.store.fmt(int(message.created_at.timestamp())) or ""
+        author = message.author.display_name
         try:
-            items = await self.deepseek.extract_benefits(
-                text, author=message.author.display_name, posted_at=self.store.fmt(int(message.created_at.timestamp())) or ""
+            items, events = await asyncio.gather(
+                self.deepseek.extract_benefits(text, author=author, posted_at=posted_at),
+                self.deepseek.extract_cross_events(text, author=author, posted_at=posted_at),
             )
         except OpenAIError:
-            log.exception("優待の報告の読み取りに失敗しました")
-            return
-        if not items:
+            log.exception("報告の読み取りに失敗しました")
             return
         for item in items:
             try:
@@ -398,17 +458,57 @@ class OniyaBot(discord.Client):
             except ValueError:
                 expires = None
             bid = self.store.add_benefit(
-                guild_id=message.guild.id, user_id=message.author.id, user_name=message.author.display_name,
+                guild_id=message.guild.id, user_id=message.author.id, user_name=author,
                 company=str(item["company"]), content=str(item["content"]), code=code,
                 quantity=item.get("quantity"), expires_on=expires, note=item.get("note"),
                 source_channel_id=message.channel.id, source_message_id=message.id,
             )
             whens = schedule_benefit_reminders(self.store, message.guild.id, bid, fallback_channel=None)
             log.info("優待を登録しました id=%s %s %s 期限=%s リマインダー=%s", bid, item["company"], item["content"], expires, whens)
-        try:
-            await message.add_reaction("✅")  # 登録したことを投稿者に知らせる（権限がなければ何もしない）
-        except discord.DiscordException:
-            pass
+        recorded = await self.apply_cross_events(message, events)
+        if items or recorded:
+            try:
+                await message.add_reaction("✅")  # 記録したことを投稿者に知らせる（権限がなければ何もしない）
+            except discord.DiscordException:
+                pass
+
+    async def apply_cross_events(self, message: discord.Message, events: list[dict]) -> int:
+        """読み取ったクロスの出来事を、add_cross / update_cross で記録する。記録した件数を返す。"""
+        assert message.guild is not None
+        gid, uid, name = message.guild.id, message.author.id, message.author.display_name
+        ctx = ToolContext(guild_id=gid, channel_id=self.store.home_channel(gid) or message.channel.id,
+                          user_id=uid, user_name=name, participants={name: uid})
+        tools = self.deepseek.tools
+        done = 0
+        for e in events:
+            try:
+                code = normalize_code(str(e.get("code") or self.store.find_code(str(e.get("company") or "")) or ""))
+            except ValueError:
+                log.info("クロスの報告を読み取りましたが、銘柄コードが分かりません: %s", e)
+                continue
+            if e["action"] == "half":
+                log.info("片建ての報告（記録はしない）: %s %s %s", name, code, e.get("note"))
+                continue
+            day = str(e.get("date") or "")[:10] or message.created_at.date().isoformat()
+            if e["action"] == "closed":
+                current = self.store.list_crosses(gid, user_id=uid, code=code)
+                if current:
+                    target = min(current, key=lambda r: abs((datetime.fromisoformat(r["ex_date"]).date()
+                                                             - datetime.fromisoformat(day).date()).days))
+                    result = await tools.run("update_cross", json.dumps({"id": target["id"], "status": "closed"}), ctx)
+                    log.info("クロスを現渡し済みにしました: %s %s -> %s", name, code, result[:200])
+                    done += 1
+                    continue
+            args = {k: v for k, v in {
+                "code": code, "status": e["action"], "on_date": day, "shares": e.get("shares"),
+                "broker": e.get("broker") or None, "month": e.get("month"),
+                "short_type": e.get("short_type") if e.get("short_type") in {"一般", "制度"} else None,
+                "note": (e.get("note") or "") + "（報告する場の投稿から記録）",
+            }.items() if v}
+            result = await tools.run("add_cross", json.dumps(args, ensure_ascii=False), ctx)
+            log.info("クロスを記録しました: %s %s %s -> %s", name, code, e["action"], result[:200])
+            done += '"ok": true' in result
+        return done
 
     async def generate(self, state: ChannelState, conversation: list[LoggedMessage], ctx: ToolContext) -> str:
         try:

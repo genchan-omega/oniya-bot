@@ -33,6 +33,7 @@ RESULT_MAX_CHARS = 16000  # 関数の結果としてモデルに渡す最大文�
 BENEFIT_REMIND_DAYS = (14, 3)  # 優待の有効期限の何日前にリマインドするか
 BENEFIT_REMIND_HOUR = 9
 CROSS_REMIND_HOUR = 8  # 権利付最終日・権利落ち日のリマインドの時刻（寄り付き前）
+CROSS_OVERDUE_DAYS = 60  # 権利落ち日をこの日数以内に過ぎた open のクロスは、現渡しの確認を1回リマインドする
 FOLLOWUP_AFTER_REMINDER_MIN = 180  # リマインダーを送ってから「ちゃんとやったか」を聞くまでの分数
 FOLLOWUP_AFTER_EVENT_MIN = 120  # 終了時刻のない予定で、開始から「どうだった」を聞くまでの分数
 NOTE_MAX_CHARS = 400  # 人物ノートの最大文字数
@@ -51,6 +52,8 @@ TASK_TOOL_NAMES |= {"list_channels", "read_channel", "analyze_channel", "read_sk
 READ_CHANNEL_MAX = 300  # read_channel で一度に読む最大の発言数
 ANALYZE_DEFAULT_MESSAGES = 3000  # analyze_channel で読む発言数の既定（新しい方から）
 ANALYZE_MAX_MESSAGES = 10000
+READ_IMAGE_BUDGET = 60  # read_channel の1回で新しく読む画像付きの発言の数
+ANALYZE_IMAGE_BUDGET = 150  # analyze_channel の1回で新しく読む画像付きの発言の数（読んだ画像は保存され、次からは読み直さない）
 
 
 class ChannelSource(Protocol):
@@ -60,8 +63,14 @@ class ChannelSource(Protocol):
         """bot が読めて、user_id の人も読めるチャンネル。{"id", "name", "category", "type"} の一覧。"""
         ...
 
-    async def history(self, channel_id: int, *, after: int | None, limit: int) -> list[LoggedMessage]:
-        """チャンネルの発言を、新しい方から limit 件まで（after は UNIX 時間）。古い順に並べて返す。"""
+    async def history(
+        self, channel_id: int, *, after: int | None, limit: int, image_budget: int = 0,
+    ) -> tuple[list[LoggedMessage], dict[str, int]]:
+        """チャンネルの発言を、新しい方から limit 件まで（after は UNIX 時間）、古い順に並べて返す。
+
+        画像付きの発言は、書き起こしを本文に「[画像の内容]」として足す。まだ読んでいない画像は、新しい方から
+        image_budget 件まで読む。2つ目の戻り値は画像の件数（画像付きの発言・読み取り済み・今回読んだ・未読）。
+        """
         ...
 
 
@@ -189,6 +198,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "days": {"type": "integer", "description": "何日前からの発言を読むか。省略すると期間を区切らない"},
             "limit": {"type": "integer", "description": f"読む発言の数（新しい方から。既定100、最大{READ_CHANNEL_MAX}）"},
             "keyword": {"type": "string", "description": "この語を含む発言だけにする"},
+            "read_images": {"type": "boolean", "description": "添付画像（スクショなど）も読むか（既定 true）。まだ読んでいない画像は1回あたり一定数まで読み、読んだ画像は保存される"},
         },
         [],
     ),
@@ -197,12 +207,15 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "チャンネルのやり取りを大量に（既定で新しい方から3000件、最大10000件）読み、指示に合う内容を抜き出してまとめる。"
         "「このチャンネルのやり取りを全部見て〜を洗い出して」「この1年で話題になった〜をまとめて」のように、"
         "read_channel では読みきれない量を扱うときに使う。中では発言を区切って別の AI に読ませ、結果をまとめて返す（時間がかかる）。"
-        "結果には誰がいつ言ったかが付く。抜き出した内容は発言者の意見であり、事実の確認は別の関数で行う。",
+        "結果には誰がいつ言ったかが付く。抜き出した内容は発言者の意見であり、事実の確認は別の関数で行う。"
+        f"添付画像（スクショ）も書き起こして読む。まだ読んでいない画像は1回あたり{ANALYZE_IMAGE_BUDGET}件まで読み、"
+        "結果の「画像」の「未読」が0でなければ、同じ引数でもう一度呼ぶと続きの画像を読める（読んだ画像は保存されるので速くなる）。",
         {
             "channel": {"type": "string", "description": "チャンネル名、#名前、またはチャンネルの ID。省略すると今のチャンネル"},
             "instruction": {"type": "string", "description": "何を抜き出すか。具体的に書く（例: 優待クロスの話に出た銘柄を、銘柄名・コード・誰が・何と言ったか・日付つきで全て抜き出す）"},
             "days": {"type": "integer", "description": "何日前からを読むか。省略すると期間を区切らない（「全て」ならこれ）"},
             "max_messages": {"type": "integer", "description": f"読む発言の最大数（新しい方から。既定{ANALYZE_DEFAULT_MESSAGES}、最大{ANALYZE_MAX_MESSAGES}）"},
+            "read_images": {"type": "boolean", "description": "添付画像（スクショなど）も読むか（既定 true）。まだ読んでいない画像は1回あたり一定数まで読み、読んだ画像は保存される"},
         },
         ["instruction"],
     ),
@@ -373,7 +386,9 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "shares": {"type": "integer", "description": "株数"},
             "broker": {"type": "string", "description": "証券会社（例: SBI、楽天、松井、auカブコム、GMO）"},
             "short_type": {"type": "string", "enum": ["一般", "制度", "不明"], "description": "売りの種類"},
-            "status": {"type": "string", "enum": ["planned", "open"], "description": "planned: これから建てる予定 / open: もう建てた（既定）"},
+            "status": {"type": "string", "enum": ["planned", "open", "closed"],
+                       "description": "planned: これから建てる予定 / open: もう建てた（既定） / closed: 現渡しまで済んだ（記録だけ）"},
+            "on_date": {"type": "string", "description": "約定日・現渡しの日（YYYY-MM-DD）。スクショや過去の投稿から記録するときに渡すと、権利月をその日を基準に決める（open・planned はその日以降で最初の権利日、closed はその日より前の直近の権利日）"},
             "about": {"type": "string", "description": "誰のクロスか（表示名）。省略すると話している本人"},
             "note": {"type": "string", "description": "取得単価・手数料・貸株料など、ほかに言われたこと"},
         },
@@ -849,16 +864,34 @@ class ToolRunner:
                         "今のチャンネル": c["id"] == ctx.channel_id or None})
         return [{k: v for k, v in c.items() if v is not None} for c in out]
 
-    async def _history(self, channel: dict[str, Any], days: Any, limit: int) -> list[LoggedMessage]:
+    async def _history(
+        self, channel: dict[str, Any], days: Any, limit: int, image_budget: int, ctx: ToolContext,
+    ) -> tuple[list[LoggedMessage], dict[str, int]]:
         assert self.channels is not None
         after = int(self.store.now().timestamp()) - int(days) * 86400 if days else None
-        msgs = await self.channels.history(channel["id"], after=after, limit=limit)
-        # 記録している発言は、画像の書き起こしを書き足した本文に差し替える
+        msgs, images = await self.channels.history(channel["id"], after=after, limit=limit, image_budget=image_budget)
+        # 記録している発言の本文のほうが長ければ（画像の書き起こしを書き足したものなど）、そちらを使う
         stored = self.store.message_contents([m.id for m in msgs])
         for m in msgs:
             if m.id in stored and len(stored[m.id]) > len(m.content):
                 m.content = stored[m.id]
-        return [m for m in msgs if m.content.strip()]
+            if not m.is_bot:
+                # 読んだチャンネルに出てくる人も「誰について」で名前から分かるようにする（add_cross の about など）
+                ctx.participants.setdefault(m.author_name, m.author_id)
+        return [m for m in msgs if m.content.strip()], images
+
+    @staticmethod
+    def _image_note(images: dict[str, int]) -> dict[str, Any]:
+        if not images.get("画像付きの発言"):
+            return {}
+        out: dict[str, Any] = {"画像": images}
+        if images.get("未読"):
+            out["画像についての注意"] = (
+                f"まだ読んでいない画像付きの発言が {images['未読']} 件ある（古い方から残っている）。"
+                "画像の中身が答えに関わるなら、同じ引数でもう一度呼ぶと続きを読める。"
+                + ("" if images.get("今回読んだ") else "今回1件も読めなかった場合は、画像の読み取りが止まっている（回数制限など）。")
+            )
+        return out
 
     def _line(self, m: LoggedMessage, max_chars: int) -> str:
         text = " / ".join(line for line in m.content.splitlines() if line.strip())
@@ -871,26 +904,30 @@ class ToolRunner:
         channel = await self._resolve_channel(a.get("channel"), ctx)
         limit = max(1, min(int(a.get("limit") or 100), READ_CHANNEL_MAX))
         keyword = str(a.get("keyword") or "").strip()
-        msgs = await self._history(channel, a.get("days"), READ_CHANNEL_MAX if keyword else limit)
+        budget = READ_IMAGE_BUDGET if a.get("read_images", True) else 0
+        msgs, images = await self._history(channel, a.get("days"), READ_CHANNEL_MAX if keyword else limit, budget, ctx)
         if keyword:
             msgs = [m for m in msgs if keyword.lower() in m.content.lower()][-limit:]
-        return {"channel": channel["name"], "件数": len(msgs), "発言": [self._line(m, 400) for m in msgs]}
+        return {"channel": channel["name"], "件数": len(msgs), "発言": [self._line(m, 700) for m in msgs],
+                **self._image_note(images)}
 
     async def _t_analyze_channel(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         if self.llm is None:
             raise ValueError("この環境では使えません")
         channel = await self._resolve_channel(a.get("channel"), ctx)
         limit = max(1, min(int(a.get("max_messages") or ANALYZE_DEFAULT_MESSAGES), ANALYZE_MAX_MESSAGES))
-        msgs = await self._history(channel, a.get("days"), limit)
+        budget = ANALYZE_IMAGE_BUDGET if a.get("read_images", True) else 0
+        msgs, images = await self._history(channel, a.get("days"), limit, budget, ctx)
         if not msgs:
             return {"channel": channel["name"], "読んだ発言": 0, "抜き出した内容": "（発言がありません）"}
-        lines = [self._line(m, 800) for m in msgs]
+        lines = [self._line(m, 1500) for m in msgs]
         result = await self.llm.analyze_lines(lines, str(a["instruction"]), channel_name=channel["name"])
         out = {
             "channel": channel["name"],
             "読んだ期間": f"{self.store.fmt(msgs[0].created_at)} 〜 {self.store.fmt(msgs[-1].created_at)}",
             "読んだ発言": len(msgs),
             **result,
+            **self._image_note(images),
         }
         if len(msgs) >= limit:
             out["注意"] = f"発言が多いため、新しい方から {limit} 件だけを読みました。それより前は読んでいません"
@@ -923,16 +960,16 @@ class ToolRunner:
             company = data.get("name")
         except Exception as e:  # 銘柄データが取れなくても、言われた内容だけで記録する
             warning = f"invest-jp.net から銘柄データを取れませんでした: {e}"
+        status = a.get("status") or "open"
+        base = date.fromisoformat(str(a["on_date"])[:10]) if a.get("on_date") else today
         if a.get("record_date"):
             record = date.fromisoformat(str(a["record_date"])[:10])
         else:
-            month = int(a["month"]) if a.get("month") else _next_rights_month(data.get("benefit_rights_date") or "", today)
-            if not month:
+            months = [int(a["month"])] if a.get("month") else _rights_months(data.get("benefit_rights_date") or "")
+            if not months:
                 raise ValueError("権利月が分かりません。month を指定するか、本人に聞く")
-            year = int(a["year"]) if a.get("year") else (today.year if month >= today.month else today.year + 1)
-            record = month_end(year, month)
+            record = _pick_record_date(months, base, past=status == "closed", year=int(a["year"]) if a.get("year") else None)
         sched = rights_schedule(record)
-        status = a.get("status") or "open"
         shares = int(a["shares"]) if a.get("shares") else None
         # 同じ人・同じ銘柄・同じ権利日のクロスがあれば、新しく作らず、言われた内容で更新する
         # （会話の履歴にある同じ話を何度も登録しないように）
@@ -1082,6 +1119,28 @@ def _date_or_none(value: Any) -> str | None:
     return date.fromisoformat(text[:10]).isoformat()
 
 
+def _rights_months(rights_text: str) -> list[int]:
+    """「2月末日 / 8月末日」のような優待権利日から、権利月の一覧。"""
+    return sorted({int(m) for m in re.findall(r"(\d{1,2})月", rights_text) if 1 <= int(m) <= 12})
+
+
+def _pick_record_date(months: list[int], base: date, *, past: bool, year: int | None = None) -> date:
+    """権利月の候補から権利確定日（月末）を選ぶ。
+
+    past=False（建てた・予定）: base 以後で、権利付最終日が base 以降の最初の権利日
+    past=True（現渡し済み）: 権利落ち日が base 以前の、直近の権利日
+    year を指定したら、その年の最初の候補月を使う。
+    """
+    if year:
+        return month_end(year, months[0])
+    candidates = [month_end(y, m) for y in (base.year - 1, base.year, base.year + 1) for m in months]
+    if past:
+        done = [d for d in candidates if date.fromisoformat(str(rights_schedule(d)["権利落ち日"])) <= base]
+        return max(done) if done else min(candidates)
+    upcoming = [d for d in candidates if date.fromisoformat(str(rights_schedule(d)["権利付最終日"])) >= base]
+    return min(upcoming) if upcoming else max(candidates)
+
+
 def _next_rights_month(rights_text: str, today: date) -> int | None:
     """「2月末日 / 8月末日」のような優待権利日から、次に来る権利月を出す。"""
     months = sorted({int(m) for m in re.findall(r"(\d{1,2})月", rights_text) if 1 <= int(m) <= 12})
@@ -1155,6 +1214,13 @@ def schedule_cross_reminders(store: Store, guild_id: int, cross_id: int, *, fall
     plan.append((r["ex_date"], f"【クロス】今日は {_cross_label(r)} の権利落ち日です。現渡しを忘れずに。"
                  "済んだら「現渡しした」と教えてくれれば記録を更新します。"))
     now = store.now().timestamp()
+    today = store.now().date()
+    ex = date.fromisoformat(r["ex_date"])
+    if r["status"] == "open" and ex < today and (today - ex).days <= CROSS_OVERDUE_DAYS:
+        # 権利落ち日を過ぎても現渡しの報告がない（昔の投稿から記録した場合など）: 次の朝に一度だけ確かめる
+        nxt = today + timedelta(days=1) if store.now().hour >= CROSS_REMIND_HOUR else today
+        plan = [(nxt.isoformat(), f"【クロス】{_cross_label(r)} は権利落ち日（{r['ex_date']}）を過ぎていますが、現渡しの記録がありません。"
+                 "現渡しが済んでいたら「現渡しした」と教えてください。まだなら返済期限と貸株料に注意。")]
     ids, whens = [], []
     for day_text, text in plan:
         day = date.fromisoformat(day_text)

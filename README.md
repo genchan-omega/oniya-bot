@@ -79,7 +79,8 @@ DeepSeek API を使って返事をする Discord bot。
 | `skills/*.md` | スキル（決まった作業の手順書）。下の「スキル」 |
 | `skills.py` | スキルの読み込み |
 | `prompts/ANALYZE_MAP.md`, `prompts/ANALYZE_REDUCE.md` | `analyze_channel` で、区切った発言を読ませる指示と、結果をまとめる指示 |
-| `web.py` | ダッシュボード（下の「ダッシュボード」） |
+| `web.py` | ダッシュボード（下の「ダッシュボード」）。ページの中身と認証 |
+| `webui.py` | ダッシュボードの見た目（レイアウト、CSS、アイコン、Markdown の簡易表示） |
 | `applog.py` | ダッシュボード用に、bot のログを DB にも残す |
 | `updater.py` | `/update` の中身（git で最新にして uv sync し、読み込めるか確かめる。失敗したら元に戻す） |
 | `deploy/oniya-bot.service` | ラズパイで常に動かすための systemd ユニットのひな形 |
@@ -178,13 +179,16 @@ bot は読めるチャンネルの発言を全て `messages` テーブルに記�
 - リマインド（知らせの送り先で本人にメンション、8:00）: 予定（planned）なら権利付最終日に「今日が権利付最終日」、予定・建てた（open）ものは権利落ち日に「現渡しを忘れずに」。
 - 「現渡しした」「やめた」で `update_cross`（closed / cancelled）にすると、残りのリマインドを止める。
 - クロス中の銘柄に優待廃止・分割などの開示が出たら、監視銘柄と同じように本人に知らせる。
+- 過去の投稿から記録して、権利落ち日を60日以内に過ぎているのに現渡しの記録がない場合は、次の朝に一度だけ確かめる。
+- 「報告する場」の投稿（本文と画像の書き起こし）から、クロスを建てた・予定・現渡しを読み取り（`prompts/CROSS_EVENTS.md`）、自動で記録・更新してリマインドを入れる。現物買いだけ・信用売りだけ（片建て）は記録しない。銘柄コードが書かれていなければ、取り込んだ銘柄データ・適時開示の会社名から探す（1つに決まらなければ記録しない）。
 
 ## 他のチャンネルを読む
 
 - `list_channels` / `read_channel` / `analyze_channel` で、同じサーバーの他のチャンネルを読む。読めるのは **bot と、頼んだ本人の両方が読めるチャンネルだけ**（本人が見られないチャンネルの中身は渡さない）。`search_messages` の結果も同じように絞る。
 - `read_channel`: Discord から最近の発言を最大300件読む。
 - `analyze_channel`: 大量の発言（既定で新しい方から3000件、最大10000件）を読み、指示に合う内容を抜き出す。発言を約3万字ずつに区切って DeepSeek に別々に読ませ（同時に4つまで、thinking なし）、結果が長ければもう1回まとめさせる。数十秒〜数分かかる。
-- 発言は Discord から読み直す（記録の保存期間より前の発言も読める）。記録に画像の書き起こしがあれば、それを使う。
+- 発言は Discord から読み直す（記録の保存期間より前の発言も読める）。
+- 添付画像（スクショ）も Gemini で書き起こして読み、`image_texts` テーブルに保存する（同じ画像は読み直さない）。1回の呼び出しで新しく読むのは `analyze_channel` で150件、`read_channel` で60件まで。読みきれなかった件数を「未読」として返し、DeepSeek は必要なら呼び直して読み進める。続けて失敗したら（回数制限など）その回は止める。
 
 ## スキル
 
@@ -192,9 +196,12 @@ bot は読めるチャンネルの発言を全て `messages` テーブルに記�
 
 - システムの指示には、スキルの名前・説明・使う場面だけを並べる。頼まれた作業がスキルに当てはまると、DeepSeek が `read_skill` で手順を読み、その手順どおりに関数を使う（使わないスキルの本文で毎回のプロンプトを長くしないため）。
 - ファイルは呼ぶたびに読み直すので、書き換えると次の返事から反映される（ラズパイでは push して `/update`）。
+- `always: true` と書いたスキルは「基礎知識」として、本文をいつもシステムの指示に入れる（短く保つ）。
 
 | スキル | 内容 |
 | --- | --- |
+| `cross-basics`（基礎知識） | クロス取引の仕組み（現物買い＋信用売りを同数、権利付最終日までに建てて権利落ち日以降に現渡し、一般／制度、逆日歩・貸株料・配当落調整金）と、投稿・スクショからクロス中・完了・片建てを見分ける決まり。`always: true` なので本文をいつもシステムの指示に入れる |
+| `cross-status` | チャンネルの投稿とスクショを全部読み（未読の画像がなくなるまで analyze_channel を呼び直す）、人×銘柄ごとにクロス中・完了・予定・要確認に分け、記録（add_cross / update_cross）とリマインドを整える |
 | `cross-candidates` | チャンネルのやり取りから話題に出たクロス銘柄を抜き出し、`get_stock_info`・`estimate_gyakuhibu`・`list_disclosures` で裏付けて、有力な順に並べる |
 | `channel-digest` | チャンネルのやり取りを、話題・決まったこと・未解決のことにまとめる |
 
@@ -257,7 +264,7 @@ bot の様子を Web で見る（読み取り専用）。bot と同じプロセ�
 | 使用量 | 日ごとのトークン数のグラフ、種類（返事・判定・要約・チャンネル分析・画像など）ごとの合計。`DEEPSEEK_PRICES` を設定すると金額の目安も出す |
 | ログ | bot のログ（INFO 以上を `APP_LOG_DAYS` 日分）。レベルで絞り込み、検索できる。例外の詳細は開いて見る |
 | データ | 優待クロス、取得した優待、リマインダー・定期投稿・タスク、監視銘柄、チャンネルの役割 |
-| スキル / プロンプト / 関数 | `skills/`・`prompts/`・人格のファイルの中身と、DeepSeek に渡している関数の一覧 |
+| スキル / プロンプト / ツール | `skills/`・`prompts/`・人格のファイルの中身（Markdown を整形して表示）と、DeepSeek に渡しているツール（関数）を分類した一覧 |
 
 外からは Cloudflare Tunnel で開き、Cloudflare Access でログインした人だけに見せる。bot は Access が付ける JWT（`Cf-Access-Jwt-Assertion`）をチームの公開鍵で検証し、`CF_ACCESS_TEAM_DOMAIN` と `CF_ACCESS_AUD` が未設定なら全て拒否する（Access の設定を間違えて公開しても中身は見えない）。手元で試すときだけ `DASHBOARD_INSECURE=true`。
 
@@ -265,7 +272,7 @@ bot の様子を Web で見る（読み取り専用）。bot と同じプロセ�
 
 前提: ドメイン（genchan-omega.dev）が Cloudflare で管理されていること（ネームサーバーが Cloudflare）。
 
-1. **Access のアプリを先に作る**: Cloudflare の Zero Trust → Access → Applications → Add an application → Self-hosted。ドメインに `oniya.genchan-omega.dev`、ポリシーは Allow で、自分のメールアドレス（Include → Emails）だけを許可する。ログイン方法は One-time PIN（メールに届くコード）か Google。
+1. **Access のアプリを先に作る**: Cloudflare の Zero Trust → Access → Applications → Add an application → Self-hosted。ドメインに `oniya.genchan-omega.dev`、ポリシーは Allow で、自分のメールアドレス（Include → Emails）だけを許可する。ログイン方法は One-time PIN（メールに届くコード。スマホからも使える）と Cloudflare アカウント。Google・GitHub でログインしたい場合は、それぞれ OAuth アプリを作って Zero Trust の ID プロバイダーに追加する。ログイン画面の色・ロゴ・文言は Zero Trust → カスタム ページ → ログイン ページで変えられる。
 2. 作ったアプリの **Application Audience (AUD) Tag** と、チームのドメイン（`<チーム名>.cloudflareaccess.com`、Zero Trust の Settings → Custom Pages などに出る）を控える。
 3. **トンネルを作る**: Zero Trust → Networks → Tunnels → Create a tunnel → Cloudflared。名前は `raspi` など。表示された「Debian / arm64」のコマンドをラズパイで実行すると、cloudflared が入り、サービスとして常に動く。
 4. トンネルの **Public Hostname** に `oniya.genchan-omega.dev` を追加し、Service を `HTTP` / `localhost:8787` にする。

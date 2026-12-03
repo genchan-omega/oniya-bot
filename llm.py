@@ -501,6 +501,20 @@ class DeepSeek:
         items = data.get("items") if isinstance(data, dict) else None
         return [i for i in items or [] if isinstance(i, dict) and i.get("company") and i.get("content")]
 
+    async def extract_cross_events(self, text: str, *, author: str, posted_at: str) -> list[dict[str, Any]]:
+        """「報告する場」の投稿から、クロスを建てた・予定・現渡しなどの出来事を読み取る。"""
+        user = f"# 投稿（投稿日時: {posted_at}、投稿者: 〈{author}〉）\n{text}"
+        raw = await self._plain(
+            [load(PROMPTS_DIR / "CROSS_EVENTS.md", name=self.name)], user, max_tokens=1500, json_mode=True, kind="benefits"
+        )
+        try:
+            data = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            log.warning("クロスの読み取りの出力を読めませんでした: %r", raw[:200])
+            return []
+        events = data.get("events") if isinstance(data, dict) else None
+        return [e for e in events or [] if isinstance(e, dict) and e.get("action") in {"open", "planned", "closed", "half"}]
+
     async def run_task(self, ctx: ToolContext, *, instruction: str, owner: str, registered_at: int, repeat: str) -> str | None:
         """登録しておいたタスクを、その時刻に関数を使って実行し、投稿する文章を返す。投稿しない場合は None。"""
         messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt(ctx)}]

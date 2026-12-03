@@ -3,6 +3,7 @@
 1つのスキルは skills/<名前>.md の1ファイル。先頭の --- で囲んだ部分に name / description / when を書き、
 その後に手順を書く。システムの指示には名前・説明・使う場面だけを並べ、手順の本文は DeepSeek が
 read_skill で読む（使わないスキルの本文で、毎回のプロンプトを長くしないため）。
+always: true と書いたスキルは「基礎知識」として、本文をいつもシステムの指示に入れる（短く保つ）。
 ファイルは呼ぶたびに読み直すので、手順を書き換えると次の返事から反映される。
 """
 
@@ -25,6 +26,7 @@ class Skill:
     when: str
     body: str
     path: Path
+    always: bool = False  # True なら本文をいつもシステムの指示に入れる（基礎知識）
 
 
 def parse(path: Path) -> Skill:
@@ -43,6 +45,7 @@ def parse(path: Path) -> Skill:
         when=meta.get("when", ""),
         body=render(text),
         path=path,
+        always=meta.get("always", "").lower() in {"true", "yes", "1"},
     )
 
 
@@ -62,10 +65,14 @@ def prompt_section() -> str:
     items = load_all()
     if not items:
         return ""
+    parts = [f"# 基礎知識: {s.description}\n\n{s.body}" for s in items if s.always]
+    items = [s for s in items if not s.always]
+    if not items:
+        return "\n\n".join(parts)
     lines = [
         "# スキル（決まった作業の手順書）",
         "次の作業を頼まれたら、まず read_skill で手順を読み、その手順に従って関数を使う。手順にない部分は自分で判断してよい。",
     ]
     for s in items:
         lines.append(f"- {s.name}: {s.description}" + (f"（使う場面: {s.when}）" if s.when else ""))
-    return "\n".join(lines)
+    return "\n\n".join([*parts, "\n".join(lines)])

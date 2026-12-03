@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -203,6 +204,14 @@ CREATE TABLE IF NOT EXISTS rights_history (
     dividend REAL,
     restriction TEXT,
     PRIMARY KEY (code, last_cum_date)
+);
+
+-- 添付画像の書き起こし（Gemini で読んだ結果）。発言 ID ごと。同じ画像を2回読まないように残す
+CREATE TABLE IF NOT EXISTS image_texts (
+    message_id INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
 );
 
 -- API の使用量（1回の呼び出しごと）。ダッシュボードで日ごとの量を見るのに使う
@@ -560,6 +569,7 @@ class Store:
             "クロス": q("SELECT COUNT(*) FROM crosses WHERE status IN ('planned', 'open')"),
             "監視銘柄": q("SELECT COUNT(*) FROM watchlist"),
             "銘柄データ": q("SELECT COUNT(*) FROM stocks"),
+            "読んだ画像": q("SELECT COUNT(*) FROM image_texts"),
             "適時開示": q("SELECT COUNT(*) FROM disclosures"),
         }
 
@@ -867,6 +877,37 @@ class Store:
     def latest_disclosure_time(self) -> int | None:
         row = self.db.execute("SELECT MAX(published_at) AS t FROM disclosures").fetchone()
         return row["t"] if row else None
+
+    # ---- 会社名から銘柄コード ----
+    def find_code(self, company: str) -> str | None:
+        """取り込んだ銘柄データ・適時開示から、会社名で銘柄コードを探す。1つに決まらなければ None（推測しない）。"""
+        key = re.sub(r"(ホールディングス|ＨＤ|HD|グループ|株式会社|\(株\)|（株）|\s)", "", company or "")
+        if len(key) < 2:
+            return None
+        rows = self.db.execute(
+            "SELECT DISTINCT code FROM (SELECT code, name AS n FROM stocks UNION SELECT code, company AS n FROM disclosures)"
+            " WHERE n LIKE ? LIMIT 3", (f"%{key}%",),
+        ).fetchall()
+        codes = {r["code"] for r in rows}
+        return codes.pop() if len(codes) == 1 else None
+
+    # ---- 画像の書き起こし ----
+    def image_texts(self, ids: list[int]) -> dict[int, str]:
+        out: dict[int, str] = {}
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            rows = self.db.execute(
+                f"SELECT message_id, text FROM image_texts WHERE message_id IN ({','.join('?' * len(part))})", part
+            ).fetchall()
+            out.update({r["message_id"]: r["text"] for r in rows})
+        return out
+
+    def save_image_text(self, message_id: int, channel_id: int, text: str) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO image_texts (message_id, channel_id, text, created_at) VALUES (?,?,?,?)",
+            (message_id, channel_id, text, int(time.time())),
+        )
+        self.db.commit()
 
     # ---- API の使用量 ----
     def add_usage(self, provider: str, kind: str, model: str | None, input_tokens: int, cache_hit: int, output_tokens: int) -> None:
