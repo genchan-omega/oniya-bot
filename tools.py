@@ -17,7 +17,7 @@ from typing import Any
 import aiohttp
 
 from market import ALERT_TAGS, MarketData, normalize_code
-from market_calendar import month_end_schedule
+from market_calendar import month_end, month_end_schedule, rights_schedule
 from store import Rule, Store
 
 log = logging.getLogger("oniya-bot.tools")
@@ -28,6 +28,7 @@ FETCH_MAX_CHARS = 12000  # 読み取ったページのうち、モデルに渡�
 RESULT_MAX_CHARS = 16000  # 関数の結果としてモデルに渡す最大文字数（会話の長さが破綻しないように）
 BENEFIT_REMIND_DAYS = (14, 3)  # 優待の有効期限の何日前にリマインドするか
 BENEFIT_REMIND_HOUR = 9
+CROSS_REMIND_HOUR = 8  # 権利付最終日・権利落ち日のリマインドの時刻（寄り付き前）
 FOLLOWUP_AFTER_REMINDER_MIN = 180  # リマインダーを送ってから「ちゃんとやったか」を聞くまでの分数
 FOLLOWUP_AFTER_EVENT_MIN = 120  # 終了時刻のない予定で、開始から「どうだった」を聞くまでの分数
 NOTE_MAX_CHARS = 400  # 人物ノートの最大文字数
@@ -39,7 +40,7 @@ TASK_TOOL_NAMES = {
     "create_reminder", "add_followup",
     # 株のデータは読むだけなので、予定の実行中（ブリーフィングなど）にも使える
     "get_stock_info", "get_gyakuhibu_history", "estimate_gyakuhibu", "get_rights_calendar",
-    "list_disclosures", "read_disclosure", "list_watchlist", "list_benefits", "query_db",
+    "list_disclosures", "read_disclosure", "list_watchlist", "list_benefits", "list_crosses", "query_db",
 }
 TASK_REGISTER_TOOLS = {"create_reminder", "add_followup"}
 
@@ -296,6 +297,55 @@ TOOL_DEFS: list[dict[str, Any]] = [
         },
         ["id"],
     ),
+    # ---- 優待クロス ----
+    _fn(
+        "add_cross",
+        "優待クロス（現物買い＋信用売り）を記録する。「○○をクロスした」「○○を200株クロスする予定」と言われたら、"
+        "誰が・どの銘柄を・いつの権利で・何株・どの証券会社でかを記録する。権利付最終日と権利落ち日は自動で計算し、"
+        "予定（planned）なら権利付最終日の朝に、予定・建てた（open）なら権利落ち日の朝に現渡しのリマインドを送る。"
+        "1回の発言に複数の銘柄があれば、銘柄ごとに呼ぶ。同じ人・銘柄・権利日のクロスがすでにあれば、新しく作らずに言われた内容で更新する。",
+        {
+            "code": {"type": "string", "description": "銘柄コード（4桁）"},
+            "month": {"type": "integer", "description": "権利月（1〜12）。省略すると invest-jp.net の優待権利日から次に来る月"},
+            "year": {"type": "integer", "description": "権利月の年。省略すると次に来るその月"},
+            "record_date": {"type": "string", "description": "権利確定日（YYYY-MM-DD）。月末以外（20日など）のときだけ指定する"},
+            "shares": {"type": "integer", "description": "株数"},
+            "broker": {"type": "string", "description": "証券会社（例: SBI、楽天、松井、auカブコム、GMO）"},
+            "short_type": {"type": "string", "enum": ["一般", "制度", "不明"], "description": "売りの種類"},
+            "status": {"type": "string", "enum": ["planned", "open"], "description": "planned: これから建てる予定 / open: もう建てた（既定）"},
+            "about": {"type": "string", "description": "誰のクロスか（表示名）。省略すると話している本人"},
+            "note": {"type": "string", "description": "取得単価・手数料・貸株料など、ほかに言われたこと"},
+        },
+        ["code"],
+    ),
+    _fn(
+        "list_crosses",
+        "記録されている優待クロスを、権利確定日が近い順に取得する。「誰が何をクロスしてる？」「今月のクロス」などに使う。",
+        {
+            "about": {"type": "string", "description": "誰のクロスか（表示名）。「全員」なら all。省略すると話している本人"},
+            "code": {"type": "string", "description": "銘柄コード（4桁）"},
+            "status": {"type": "string", "enum": ["current", "planned", "open", "closed", "cancelled", "all"],
+                       "description": "current（既定）: 予定と建てたもの"},
+            "month": {"type": "integer", "description": "権利月（1〜12）で絞る"},
+            "year": {"type": "integer"},
+        },
+        [],
+    ),
+    _fn(
+        "update_cross",
+        "記録した優待クロスを直す、または「現渡しした」「やめた」を記録する。id は list_crosses で確認する。"
+        "closed・cancelled にすると、残っているリマインドも止める。",
+        {
+            "id": {"type": "integer"},
+            "status": {"type": "string", "enum": ["planned", "open", "closed", "cancelled"],
+                       "description": "open: 建てた, closed: 現渡しした, cancelled: やめた・登録の誤り"},
+            "shares": {"type": "integer"}, "broker": {"type": "string"},
+            "short_type": {"type": "string", "enum": ["一般", "制度", "不明"]},
+            "record_date": {"type": "string", "description": "権利確定日（YYYY-MM-DD）。直すと権利付最終日なども計算し直す"},
+            "note": {"type": "string"},
+        },
+        ["id"],
+    ),
     # ---- 株のデータ ----
     _fn(
         "get_stock_info",
@@ -386,6 +436,8 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "- rights_history(code, last_cum_date, fee, max_fee, days, close_price, gap, dividend, restriction): 同上の銘柄の逆日歩の履歴\n"
         "- disclosures(id, code, company, title, url, published_at, exchange, tags): 適時開示。published_at は UNIX 時間\n"
         "- benefits(id, user_name, code, company, content, quantity, expires_on, status, note, created_at): このサーバーの取得済みの優待\n"
+        "- crosses(id, user_name, code, company, shares, broker, short_type, record_date, last_cum_date, ex_date, status, note, created_at): "
+        "このサーバーの優待クロス。status は planned / open / closed / cancelled\n"
         "- watchlist(user_name, code, note, created_at): このサーバーの監視リスト\n"
         "- reminders(id, text, due_at, rule, mode, active), events(...): このサーバーのリマインダーと予定",
         {"sql": {"type": "string"}},
@@ -693,6 +745,99 @@ class ToolRunner:
             reminders = schedule_benefit_reminders(self.store, ctx.guild_id, bid, fallback_channel=ctx.channel_id)
         return {"ok": True, "benefit": self._benefit_view(self.store.get_benefit(ctx.guild_id, bid)), "reminders": reminders}
 
+    # ---- 優待クロス ----
+    def _cross_view(self, r: Any) -> dict[str, Any]:
+        keys = ("id", "user_name", "code", "company", "shares", "broker", "short_type", "record_date",
+                "last_cum_date", "ex_date", "status", "note")
+        out = {k: r[k] for k in keys if r[k] is not None}
+        if r["status"] in ("planned", "open"):
+            out["days_to_last_cum"] = (date.fromisoformat(r["last_cum_date"]) - self.store.now().date()).days
+        return out
+
+    async def _t_add_cross(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        uid, name = self._resolve(a.get("about"), ctx)
+        code = normalize_code(a["code"])
+        today = self.store.now().date()
+        company, warning = None, None
+        data: dict[str, Any] = {}
+        try:
+            data = await self.market.stock(code)
+            company = data.get("name")
+        except Exception as e:  # 銘柄データが取れなくても、言われた内容だけで記録する
+            warning = f"invest-jp.net から銘柄データを取れませんでした: {e}"
+        if a.get("record_date"):
+            record = date.fromisoformat(str(a["record_date"])[:10])
+        else:
+            month = int(a["month"]) if a.get("month") else _next_rights_month(data.get("benefit_rights_date") or "", today)
+            if not month:
+                raise ValueError("権利月が分かりません。month を指定するか、本人に聞く")
+            year = int(a["year"]) if a.get("year") else (today.year if month >= today.month else today.year + 1)
+            record = month_end(year, month)
+        sched = rights_schedule(record)
+        status = a.get("status") or "open"
+        shares = int(a["shares"]) if a.get("shares") else None
+        # 同じ人・同じ銘柄・同じ権利日のクロスがあれば、新しく作らず、言われた内容で更新する
+        # （会話の履歴にある同じ話を何度も登録しないように）
+        same = [r for r in self.store.list_crosses(ctx.guild_id, user_id=uid, code=code)
+                if r["record_date"] == record.isoformat()]
+        if same:
+            cid = same[0]["id"]
+            fields = {k: v for k, v in {"shares": shares, "broker": a.get("broker"), "short_type": a.get("short_type"),
+                                         "note": a.get("note")}.items() if v}
+            if a.get("status") and a["status"] != same[0]["status"]:
+                fields["status"] = a["status"]
+            self.store.update_cross(ctx.guild_id, cid, **fields)
+            reminders: list[str] = []
+            if "status" in fields:
+                cancel_cross_reminders(self.store, ctx.guild_id, cid)
+                reminders = schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
+            return {"ok": True, "already_recorded": True, "updated": sorted(fields),
+                    "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
+        cid = self.store.add_cross(
+            guild_id=ctx.guild_id, user_id=uid, user_name=name, code=code, company=company,
+            shares=shares, broker=a.get("broker"), short_type=a.get("short_type"), record_date=record.isoformat(),
+            last_cum_date=str(sched["権利付最終日"]), ex_date=str(sched["権利落ち日"]), status=status,
+            note=a.get("note"), source_channel_id=ctx.channel_id,
+        )
+        reminders = schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
+        out = {"ok": True, "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
+        if warning:
+            out["note"] = warning
+        return out
+
+    async def _t_list_crosses(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        about = a.get("about")
+        uid = None if str(about or "").lower() in {"all", "全員"} else self._resolve(about, ctx)[0]
+        status = a.get("status") or "current"
+        statuses = {"current": ("planned", "open"), "all": None}.get(status, (status,))
+        record_from = record_to = None
+        if a.get("month"):
+            today = self.store.now().date()
+            month = int(a["month"])
+            year = int(a.get("year") or (today.year if month >= today.month else today.year + 1))
+            record_from, record_to = date(year, month, 1).isoformat(), month_end(year, month).isoformat()
+        code = normalize_code(a["code"]) if a.get("code") else None
+        rows = self.store.list_crosses(ctx.guild_id, user_id=uid, statuses=statuses, code=code,
+                                       record_from=record_from, record_to=record_to)
+        return [self._cross_view(r) for r in rows]
+
+    async def _t_update_cross(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        cid = int(a["id"])
+        if self.store.get_cross(ctx.guild_id, cid) is None:
+            raise ValueError(f"id {cid} のクロスはありません")
+        fields: dict[str, Any] = {k: a[k] for k in ("status", "broker", "short_type", "note") if k in a}
+        if a.get("shares"):
+            fields["shares"] = int(a["shares"])
+        if a.get("record_date"):
+            sched = rights_schedule(date.fromisoformat(str(a["record_date"])[:10]))
+            fields.update(record_date=sched["権利確定日"], last_cum_date=sched["権利付最終日"], ex_date=sched["権利落ち日"])
+        self.store.update_cross(ctx.guild_id, cid, **fields)
+        reminders: list[str] = []
+        if "status" in fields or "record_date" in fields:
+            cancel_cross_reminders(self.store, ctx.guild_id, cid)
+            reminders = schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
+        return {"ok": True, "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
+
     # ---- 株のデータ ----
     async def _t_get_stock_info(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         return self.market.stock_summary(await self.market.stock(a["code"]))
@@ -829,3 +974,46 @@ def cancel_benefit_reminders(store: Store, guild_id: int, benefit_id: int) -> No
     for rid in json.loads(r["reminder_ids"]):
         store.cancel_reminder(guild_id, int(rid))
     store.update_benefit(guild_id, benefit_id, reminder_ids=None)
+
+
+def _cross_label(r: Any) -> str:
+    shares = f" {r['shares']}株" if r["shares"] else ""
+    broker = f"（{r['broker']}）" if r["broker"] else ""
+    return f"{r['code']} {r['company'] or ''}{shares}{broker}".replace("  ", " ")
+
+
+def schedule_cross_reminders(store: Store, guild_id: int, cross_id: int, *, fallback_channel: int | None) -> list[str]:
+    """クロスのリマインダーを作る。予定なら権利付最終日の朝、予定・建てたものは権利落ち日の朝（現渡し）。"""
+    r = store.get_cross(guild_id, cross_id)
+    if r is None or r["status"] not in ("planned", "open"):
+        return []
+    channel = store.home_channel(guild_id) or fallback_channel
+    if channel is None:
+        return []
+    plan: list[tuple[str, str]] = []
+    if r["status"] == "planned":
+        plan.append((r["last_cum_date"], f"【クロス】今日は {_cross_label(r)} の権利付最終日です（権利確定日 {r['record_date']}）。"
+                     "建てたら「建てた」と教えてくれれば記録を更新します。"))
+    plan.append((r["ex_date"], f"【クロス】今日は {_cross_label(r)} の権利落ち日です。現渡しを忘れずに。"
+                 "済んだら「現渡しした」と教えてくれれば記録を更新します。"))
+    now = store.now().timestamp()
+    ids, whens = [], []
+    for day_text, text in plan:
+        day = date.fromisoformat(day_text)
+        due = int(datetime(day.year, day.month, day.day, CROSS_REMIND_HOUR, tzinfo=store.tz).timestamp())
+        if due <= now:
+            continue
+        ids.append(store.add_reminder(guild_id=guild_id, channel_id=channel, user_id=r["user_id"],
+                                      text=text, due_at=due, mention_user=True))
+        whens.append(store.fmt(due))
+    store.update_cross(guild_id, cross_id, reminder_ids=json.dumps(ids) if ids else None)
+    return whens
+
+
+def cancel_cross_reminders(store: Store, guild_id: int, cross_id: int) -> None:
+    r = store.get_cross(guild_id, cross_id)
+    if r is None or not r["reminder_ids"]:
+        return
+    for rid in json.loads(r["reminder_ids"]):
+        store.cancel_reminder(guild_id, int(rid))
+    store.update_cross(guild_id, cross_id, reminder_ids=None)

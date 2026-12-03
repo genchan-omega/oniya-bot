@@ -141,6 +141,29 @@ CREATE TABLE IF NOT EXISTS benefits (
 );
 CREATE INDEX IF NOT EXISTS idx_benefits_guild ON benefits (guild_id, status, expires_on);
 
+-- 優待クロス（優待のための現物買い＋信用売り）。誰がどの銘柄をいつの権利で何株クロスしているか
+CREATE TABLE IF NOT EXISTS crosses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    user_name TEXT NOT NULL,
+    code TEXT NOT NULL,                -- 銘柄コード
+    company TEXT,                      -- 会社名（分かれば）
+    shares INTEGER,                    -- 株数
+    broker TEXT,                       -- 証券会社（例: SBI, 楽天, 松井, auカブコム）
+    short_type TEXT,                   -- 売りの種類: 一般 / 制度 / 不明
+    record_date TEXT NOT NULL,         -- 権利確定日（YYYY-MM-DD）
+    last_cum_date TEXT NOT NULL,       -- 権利付最終日（東証の営業日から計算）
+    ex_date TEXT NOT NULL,             -- 権利落ち日（現渡しの目安）
+    status TEXT NOT NULL DEFAULT 'open',  -- planned: 予定 / open: 建てた / closed: 現渡し済み / cancelled: やめた・誤り
+    note TEXT,                         -- 取得単価、手数料、逆日歩の実績など
+    source_channel_id INTEGER,
+    reminder_ids TEXT,                 -- 権利付最終日・権利落ち日のリマインダーの ID（JSON の配列）
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crosses_guild ON crosses (guild_id, status, record_date);
+
 -- 監視している銘柄。適時開示が出たら知らせる
 CREATE TABLE IF NOT EXISTS watchlist (
     guild_id INTEGER NOT NULL,
@@ -492,6 +515,7 @@ class Store:
             "人物ノート": q("SELECT COUNT(*) FROM people WHERE note IS NOT NULL"),
             "気にかけること": q("SELECT COUNT(*) FROM followups WHERE status = 'pending'"),
             "優待": q("SELECT COUNT(*) FROM benefits WHERE status = 'active'"),
+            "クロス": q("SELECT COUNT(*) FROM crosses WHERE status IN ('planned', 'open')"),
             "監視銘柄": q("SELECT COUNT(*) FROM watchlist"),
             "銘柄データ": q("SELECT COUNT(*) FROM stocks"),
             "適時開示": q("SELECT COUNT(*) FROM disclosures"),
@@ -636,6 +660,67 @@ class Store:
     def benefits_from_message(self, message_id: int) -> list[sqlite3.Row]:
         return self.db.execute("SELECT * FROM benefits WHERE source_message_id = ?", (message_id,)).fetchall()
 
+    # ---- 優待クロス ----
+    def add_cross(
+        self, *, guild_id: int, user_id: int, user_name: str, code: str, record_date: str, last_cum_date: str,
+        ex_date: str, company: str | None = None, shares: int | None = None, broker: str | None = None,
+        short_type: str | None = None, status: str = "open", note: str | None = None,
+        source_channel_id: int | None = None,
+    ) -> int:
+        now = int(time.time())
+        cur = self.db.execute(
+            "INSERT INTO crosses (guild_id, user_id, user_name, code, company, shares, broker, short_type, record_date,"
+            " last_cum_date, ex_date, status, note, source_channel_id, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (guild_id, user_id, user_name, code, company, shares, broker, short_type, record_date, last_cum_date,
+             ex_date, status, note, source_channel_id, now, now),
+        )
+        self.db.commit()
+        return int(cur.lastrowid)
+
+    def get_cross(self, guild_id: int, cross_id: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM crosses WHERE id = ? AND guild_id = ?", (cross_id, guild_id)).fetchone()
+
+    CROSS_FIELDS = ("code", "company", "shares", "broker", "short_type", "record_date", "last_cum_date", "ex_date",
+                    "status", "note", "reminder_ids")
+
+    def update_cross(self, guild_id: int, cross_id: int, **fields: Any) -> bool:
+        fields = {k: v for k, v in fields.items() if k in self.CROSS_FIELDS}
+        if not fields:
+            return False
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        cur = self.db.execute(
+            f"UPDATE crosses SET {sets}, updated_at = ? WHERE id = ? AND guild_id = ?",
+            (*fields.values(), int(time.time()), cross_id, guild_id),
+        )
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def list_crosses(
+        self, guild_id: int, *, user_id: int | None = None, statuses: tuple[str, ...] | None = ("planned", "open"),
+        code: str | None = None, record_from: str | None = None, record_to: str | None = None, limit: int = 100,
+    ) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM crosses WHERE guild_id = ?"
+        args: list[Any] = [guild_id]
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            args.append(user_id)
+        if statuses:
+            sql += f" AND status IN ({','.join('?' * len(statuses))})"
+            args.extend(statuses)
+        if code:
+            sql += " AND code = ?"
+            args.append(code)
+        if record_from:
+            sql += " AND record_date >= ?"
+            args.append(record_from)
+        if record_to:
+            sql += " AND record_date <= ?"
+            args.append(record_to)
+        sql += " ORDER BY record_date, code, id LIMIT ?"
+        args.append(limit)
+        return self.db.execute(sql, args).fetchall()
+
     # ---- 監視銘柄 ----
     def watch(self, guild_id: int, user_id: int, code: str, note: str | None) -> None:
         self.db.execute(
@@ -660,11 +745,12 @@ class Store:
         ).fetchall()
 
     def interested_users(self, code: str) -> list[tuple[int, int, str]]:
-        """その銘柄を監視している人と、その銘柄の優待を使わずに持っている人。(guild_id, user_id, 理由) の一覧。"""
+        """その銘柄を監視している人、クロスしている（予定の）人、その銘柄の優待を使わずに持っている人。(guild_id, user_id, 理由) の一覧。"""
         rows = self.db.execute(
             "SELECT guild_id, user_id, '監視中' AS why FROM watchlist WHERE code = ?"
+            " UNION SELECT guild_id, user_id, 'クロス中' FROM crosses WHERE code = ? AND status IN ('planned', 'open')"
             " UNION SELECT guild_id, user_id, '優待を保有中' FROM benefits WHERE code = ? AND status = 'active'",
-            (code, code),
+            (code, code, code),
         ).fetchall()
         seen: dict[tuple[int, int], str] = {}
         for r in rows:
@@ -747,6 +833,8 @@ class Store:
     QUERY_GUILD_TABLES = {
         "benefits": "SELECT id, user_name, code, company, content, quantity, expires_on, status, note, created_at"
                     " FROM main.benefits WHERE guild_id = {gid}",
+        "crosses": "SELECT id, user_name, code, company, shares, broker, short_type, record_date, last_cum_date, ex_date,"
+                   " status, note, created_at FROM main.crosses WHERE guild_id = {gid}",
         "watchlist": "SELECT p.name AS user_name, w.code, w.note, w.created_at FROM main.watchlist w"
                      " LEFT JOIN main.people p ON p.guild_id = w.guild_id AND p.user_id = w.user_id WHERE w.guild_id = {gid}",
         "reminders": "SELECT id, text, due_at, rule, mode, active FROM main.reminders WHERE guild_id = {gid}",
@@ -762,7 +850,7 @@ class Store:
             views = set(self.QUERY_GUILD_TABLES)
             allowed_tables = set(self.QUERY_GLOBAL_TABLES)
             # ビューの中で読む表（ビュー経由のときは source にビュー名が入る）
-            view_sources = {"benefits", "watchlist", "people", "reminders", "events"}
+            view_sources = {"benefits", "crosses", "watchlist", "people", "reminders", "events"}
 
             def authorize(action: int, arg1: Any, arg2: Any, dbname: Any, source: Any) -> int:
                 if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE):

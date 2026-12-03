@@ -35,6 +35,7 @@ from store import LoggedMessage, Rule, Store
 from market import ALERT_TAGS, normalize_code
 from tools import ToolContext, schedule_benefit_reminders
 from vision import IMAGE_TYPES, Vision
+import updater
 
 load_dotenv()
 
@@ -69,6 +70,8 @@ ALERT_MAX_AGE_SEC = 3 * 3600  # これより古い開示は、新しく取り込
 LOG_RETENTION_DAYS = int(os.getenv("LOG_RETENTION_DAYS", "180"))  # 発言の記録を残す日数
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Tokyo"))
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
+# /update を使える人の Discord のユーザー ID（カンマ区切り）。アプリの持ち主は書かなくても使える
+ADMIN_USER_IDS = {int(x) for x in os.getenv("ADMIN_USER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 PROFILE = os.getenv("PROFILE", "oniya")
 
 
@@ -160,6 +163,17 @@ class OniyaBot(discord.Client):
         self.channels: dict[int, ChannelState] = {}
         self.backfilled: set[int] = set()  # 起動後に過去の発言を読み込んだチャンネル
         self.running_tasks: set[asyncio.Task] = set()  # 実行中のタスク（schedule_task で登録した予定）
+        self.update_lock = asyncio.Lock()  # /update を同時に2つ動かさない
+        self.restart_requested = False  # /update で更新したら、終了後に起動し直す
+
+    async def is_admin(self, user: discord.abc.User) -> bool:
+        """/update を使える人: ADMIN_USER_IDS に書いた人と、Discord のアプリの持ち主（チームならそのメンバー）。"""
+        if user.id in ADMIN_USER_IDS:
+            return True
+        app = await self.application_info()
+        if app.team:
+            return any(m.id == user.id for m in app.team.members)
+        return app.owner.id == user.id
 
     def state(self, channel_id: int, guild_id: int) -> ChannelState:
         return self.channels.setdefault(channel_id, ChannelState(guild_id=guild_id))
@@ -736,6 +750,36 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         for chunk in chunks[1:]:
             await interaction.followup.send(chunk, ephemeral=True)
 
+    @bot.tree.command(name="update", description="GitHub の最新のコードに更新して、bot を再起動する（管理者のみ）")
+    @app_commands.describe(restart="最新のときも再起動する")
+    async def update_command(interaction: discord.Interaction, restart: bool = False) -> None:
+        if not await bot.is_admin(interaction.user):
+            await interaction.response.send_message("このコマンドは bot の管理者だけが使えます。", ephemeral=True)
+            return
+        if bot.update_lock.locked():
+            await interaction.response.send_message("いま更新中です。終わるまで待ってください。", ephemeral=True)
+            return
+        async with bot.update_lock:
+            await interaction.response.send_message("GitHub から最新のコードを取得しています…", ephemeral=True)
+            result = await updater.update()
+            lines = [f"**{result.message}**"]
+            if result.changed:
+                lines.append(f"`{result.old}` → `{result.new}`")
+                lines += [f"- {c}" for c in result.commits[:15]]
+                if len(result.commits) > 15:
+                    lines.append(f"…ほか {len(result.commits) - 15} 件")
+            if result.output:
+                lines.append(f"```\n{result.output}\n```")
+            restarting = result.ok and (result.changed or restart)
+            if restarting:
+                lines.append("再起動します。10〜30秒ほどで戻ります。")
+            log.info("/update by %s: %s %s→%s", interaction.user, result.message, result.old, result.new)
+            for chunk in split_message("\n".join(lines)):
+                await interaction.followup.send(chunk, ephemeral=True)
+            if restarting:
+                bot.restart_requested = True
+                await bot.close()
+
     return bot
 
 
@@ -751,7 +795,17 @@ def main() -> None:
     models = [m.strip() for m in os.getenv("GEMINI_MODELS", "").split(",") if m.strip()]
     vision = Vision(os.getenv("GEMINI_API_KEY") or None, models or None)
     log.info("画像の読み取り: %s", f"オン（{vision.model}）" if vision.enabled else "オフ（GEMINI_API_KEY が未設定）")
-    create_bot(deepseek, store, vision).run(token, log_handler=None)
+    bot = create_bot(deepseek, store, vision)
+    bot.run(token, log_handler=None)
+    if bot.restart_requested:
+        if updater.under_systemd():
+            # systemd（Restart=always）が新しいコードで起動し直す
+            log.info("/update のため終了します。systemd が起動し直します")
+            return
+        # systemd の外（手元で uv run しているなど）では、自分自身を起動し直す
+        log.info("/update のため起動し直します")
+        store.db.close()
+        os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ DeepSeek API を使って返事をする Discord bot。
 | 「これから関西弁で短めに返して」 | `set_reply_style` |
 | 「先週話してた〇〇の件どうなった？」 | `search_messages` |
 | 「吉野家の優待届いた、期限は来年5月末」「すかいらーくの使った」「俺の優待で期限近いのある？」 | `add_benefit`, `update_benefit`, `list_benefits` |
+| 「吉野家を SBI で200株クロスした」「12月はすかいらーくをクロスする予定」「現渡しした」「今月だれが何クロスしてる？」 | `add_cross`, `update_cross`, `list_crosses` |
 | 「9861 の優待と逆日歩教えて」「2月に200株クロスしたら逆日歩どれくらい？」 | `get_stock_info`, `get_gyakuhibu_history`, `estimate_gyakuhibu` |
 | 「12月の権利付最終日いつ？」 | `get_rights_calendar` |
 | 「今日の開示で優待関係あった？」「その開示の中身読んで」 | `list_disclosures`, `read_disclosure` |
@@ -49,6 +50,7 @@ DeepSeek API を使って返事をする Discord bot。
   - `benefit_reports` : 優待の報告を読み取る（下の「取得した優待」）。bot が発言できないチャンネルでもよい
   - `home` : 知らせの送り先（優待の期限・適時開示の知らせを送る。サーバーに1つ。未設定なら `proactive` のチャンネルに送る）
 - `/checkin [level]` : 気にかけていることの一覧と、声かけの頻度を表示する（自分にだけ見える）。`level` で頻度を変える（サーバー管理の権限が要る）
+- `/update [restart]` : GitHub の最新のコードに更新して再起動する（下の「ラズパイで動かす」）。使えるのは Discord のアプリの持ち主と `ADMIN_USER_IDS` の人だけ。`restart:True` なら最新のときも再起動する
 
 ## ファイル
 
@@ -68,11 +70,14 @@ DeepSeek API を使って返事をする Discord bot。
 | `llm.py` | プロンプトの組み立て、関数呼び出しの繰り返し、判定、要約 |
 | `prompts.py` | プロンプトのファイルの読み込み（`<!-- -->` を取り除き、`{{name}}` などを置き換える） |
 | `tools.py` | DeepSeek に渡す関数の定義と、その実行処理 |
-| `store.py` | SQLite への保存（発言の記録、リマインダー、予定、記憶、人物ノート、気にかけること、返信スタイル、優待、監視銘柄、銘柄データ、適時開示）と、読み取り専用の SQL |
+| `store.py` | SQLite への保存（発言の記録、リマインダー、予定、記憶、人物ノート、気にかけること、返信スタイル、優待、優待クロス、監視銘柄、銘柄データ、適時開示）と、読み取り専用の SQL |
 | `market.py` | invest-jp.net（銘柄・優待・逆日歩の履歴）と TDnet（適時開示）の取得、逆日歩の見込みの計算 |
 | `market_calendar.py` | 東証の営業日と、権利付最終日・権利落ち日・逆日歩の日数の計算 |
 | `investjp_parse.py` | invest-jp.net の銘柄ページの分解（cross-trading-management-app のスクレイパーの `parse_html` を写したもの） |
 | `vision.py` | 添付画像の読み取り（Gemini） |
+| `updater.py` | `/update` の中身（git で最新にして uv sync し、読み込めるか確かめる。失敗したら元に戻す） |
+| `deploy/oniya-bot.service` | ラズパイで常に動かすための systemd ユニットのひな形 |
+| `deploy/install_pi.sh` | ラズパイへの導入（uv、依存関係、.env、systemd ユニット） |
 
 使う人格は環境変数 `PROFILE`（既定は `oniya`）で選ぶ。プロンプトのファイルは返事のたびに読み直す。
 
@@ -160,6 +165,14 @@ bot は読めるチャンネルの発言を全て `messages` テーブルに記�
 - 有効期限があれば、期限の14日前と3日前の9:00に、知らせの送り先で本人にメンションしてリマインドする。
 - 会話で「使った」と言えば記録を更新し、残りのリマインドを止める（`update_benefit`）。報告する場以外で「届いた」と言った分は `add_benefit` で登録する。
 
+## 優待クロス
+
+- 会話で「○○をクロスした／する予定」と言われたら、誰が・どの銘柄・何株・どの証券会社・一般か制度か・いつの権利かを `crosses` テーブルに記録する（`add_cross`）。言われていないことは推測で埋めない。
+- 権利月を言わなければ、invest-jp.net の優待権利日から次に来る月にする。権利付最終日・権利落ち日は東証の営業日から計算する。月末以外の権利日（20日など）は `record_date` で指定する。
+- リマインド（知らせの送り先で本人にメンション、8:00）: 予定（planned）なら権利付最終日に「今日が権利付最終日」、予定・建てた（open）ものは権利落ち日に「現渡しを忘れずに」。
+- 「現渡しした」「やめた」で `update_cross`（closed / cancelled）にすると、残りのリマインドを止める。
+- クロス中の銘柄に優待廃止・分割などの開示が出たら、監視銘柄と同じように本人に知らせる。
+
 ## 株のデータ
 
 DeepSeek にはデータをまとめて渡さず、関数で必要な分だけを取りに行かせる。日付・金額の計算は Python で行い、DeepSeek は結果を説明するだけにする。
@@ -171,8 +184,8 @@ DeepSeek にはデータをまとめて渡さず、関数で必要な分だけ�
 | 権利付最終日・権利落ち日・逆日歩の日数 | 東証の営業日（土日、祝日、12/31〜1/3 が休み） | 計算する。受渡しは T+2 |
 
 - 逆日歩の見込み（`estimate_gyakuhibu`）: 同じ権利月の過去の逆日歩（直近10年、株式分割・併合より後）から「過去の中央値並み」「過去の最大並み」を、直近の最高料率から「最高料率に張り付いた場合」を、今年の日数で計算する。今の株価は取れないので、最高料率は株価の変化で補正しない。
-- 監視銘柄（`watch_stock`）と、保有中の優待の銘柄で、優待・分割・配当・業績修正・上場廃止などの開示が出たら、知らせの送り先で本人に知らせる。
-- `query_db` は読み取り専用の接続で SELECT 文だけを実行する。読めるのは `stocks`、`rights_history`、`disclosures` と、このサーバーの行だけに絞った `benefits`、`watchlist`、`reminders`、`events`（発言の記録や人物ノートは読めない）。結果は50行まで。
+- 監視銘柄（`watch_stock`）、クロス中の銘柄、保有中の優待の銘柄で、優待・分割・配当・業績修正・上場廃止などの開示が出たら、知らせの送り先で本人に知らせる。
+- `query_db` は読み取り専用の接続で SELECT 文だけを実行する。読めるのは `stocks`、`rights_history`、`disclosures` と、このサーバーの行だけに絞った `benefits`、`crosses`、`watchlist`、`reminders`、`events`（発言の記録や人物ノートは読めない）。結果は50行まで。
 - 関数の結果は16,000字で切る（会話が長くなりすぎて破綻しないように）。
 
 ## 画像の読み取り
@@ -190,7 +203,24 @@ DeepSeek は画像を読めないため、`GEMINI_API_KEY` を設定すると、
 uv run main.py
 ```
 
-PC と Railway で同時に動かすと、同じメッセージに2回返事をするので注意。
+PC と Railway（ラズパイ）で同時に動かすと、同じメッセージに2回返事をするので注意。
+
+## ラズパイで動かす
+
+systemd のサービスとして動かし、落ちても電源を入れ直しても自動で起動するようにする。
+
+```bash
+git clone https://github.com/genchan-omega/oniya-bot.git ~/oniya-bot
+cd ~/oniya-bot
+sudo ./deploy/install_pi.sh      # uv・依存関係・.env・systemd ユニットを用意する
+nano .env                        # DISCORD_TOKEN などを入れる（Railway の Variables と同じ値）
+sudo systemctl start oniya-bot
+journalctl -u oniya-bot -f       # ログを見る
+```
+
+- データは `~/oniya-bot/data/oniya.db`（`DATA_DIR` で変えられる）。
+- コードを更新するときは、GitHub に push してから Discord で `/update` を使う。bot が別のプロセスで `git fetch` → 手元に変更がないことを確かめて早送りで更新 → `uv sync --frozen` → 新しいコードを読み込めるか確認、まで行い、成功したら bot が終了して systemd が新しいコードで起動し直す。途中で失敗したら元のコミットに戻し、bot は古いコードのまま動き続ける。
+- ラズパイの上でファイルを直接書き換えていると、上書きしないよう `/update` は止まる（`git status` で確認する）。
 
 ## データの保存先
 

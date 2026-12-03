@@ -1,0 +1,30 @@
+# oniya-bot を常に動かし続けるための systemd ユニット（ひな形）。
+# @USER@ などは install_pi.sh が置き換えて /etc/systemd/system/oniya-bot.service に置く。
+#
+#   状態を見る:   systemctl status oniya-bot
+#   ログを見る:   journalctl -u oniya-bot -f
+#   再起動:       sudo systemctl restart oniya-bot
+[Unit]
+Description=oniya-bot (Discord bot)
+Wants=network-online.target
+After=network-online.target
+# 起動に失敗し続ける場合（トークンの誤りなど）は、10分に10回までで諦める
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+# .env はリポジトリのフォルダのものを main.py が読む。データは DATA_DIR（既定は @DIR@/data）
+Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@UV@ run --frozen --no-dev python main.py
+# /update で更新すると bot は自分で終了する。always なので、正常に終了しても新しいコードで起動し直す
+Restart=always
+RestartSec=5
+# Raspberry Pi 3（メモリ1GB）で他を巻き込まないよう、使いすぎたら止めて起動し直す
+MemoryMax=500M
+
+[Install]
+WantedBy=multi-user.target
