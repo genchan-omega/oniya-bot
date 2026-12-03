@@ -10,7 +10,7 @@ import base64
 import logging
 
 import aiohttp
-from openai import AsyncOpenAI, OpenAIError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, OpenAIError
 
 log = logging.getLogger("oniya-bot.vision")
 
@@ -18,6 +18,11 @@ GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif", "image/heic", "image/heif"}
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGES = 4  # 1つの発言で読み取る画像の数
+# 既定のモデル。Flash 本体は混雑で 503 が続くことがあるため、書き起こしには十分な Flash-Lite を使う
+DEFAULT_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+REQUEST_TIMEOUT = 30.0  # 1つのモデルを待つ秒数。待っている間はチャンネルの返事も止まるため短めにする
+# このエラーなら次のモデルで読み直す（混雑・回数制限・モデルの廃止・サーバーの不調）
+RETRY_STATUS = {404, 429, 500, 502, 503, 504}
 
 PROMPT = (
     "Discord に投稿された画像です。後で文章だけを読む別の AI が使えるよう、日本語で書き起こしてください。\n"
@@ -31,9 +36,17 @@ PROMPT = (
 
 
 class Vision:
-    def __init__(self, api_key: str | None, model: str) -> None:
-        self.model = model
-        self.client = AsyncOpenAI(api_key=api_key, base_url=GEMINI_BASE_URL) if api_key else None
+    def __init__(self, api_key: str | None, models: list[str] | None = None) -> None:
+        """models は先頭から順に試す。読めなければ次のモデルで読み直す。"""
+        self.models = models or list(DEFAULT_MODELS)
+        self.client = (
+            AsyncOpenAI(api_key=api_key, base_url=GEMINI_BASE_URL, timeout=REQUEST_TIMEOUT, max_retries=0)
+            if api_key else None
+        )
+
+    @property
+    def model(self) -> str:
+        return " → ".join(self.models)
 
     @property
     def enabled(self) -> bool:
@@ -59,15 +72,38 @@ class Vision:
                 parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}})
         if len(parts) == 1:
             return None
-        try:
-            res = await self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": parts}],
-                max_tokens=2000,
-            )
-        except OpenAIError:
-            log.exception("画像の読み取りに失敗しました")
-            return None
-        text = (res.choices[0].message.content or "").strip()
-        log.info("画像を読み取りました images=%d chars=%d", len(parts) - 1, len(text))
-        return text or None
+        for model in self.models:
+            try:
+                res = await self.client.chat.completions.create(
+                    model=model,
+                    messages=[{"role": "user", "content": parts}],
+                    max_tokens=2000,
+                )
+            except (APITimeoutError, APIConnectionError) as e:
+                log.warning("画像の読み取りに失敗しました model=%s: %s", model, type(e).__name__)
+                continue
+            except APIStatusError as e:
+                log.warning("画像の読み取りに失敗しました model=%s status=%s: %s", model, e.status_code, _error_message(e))
+                if e.status_code in RETRY_STATUS:
+                    continue
+                return None
+            except OpenAIError:
+                log.exception("画像の読み取りに失敗しました model=%s", model)
+                return None
+            text = (res.choices[0].message.content or "").strip()
+            log.info("画像を読み取りました model=%s images=%d chars=%d", model, len(parts) - 1, len(text))
+            return text or None
+        log.error("どのモデルでも画像を読み取れませんでした: %s", ", ".join(self.models))
+        return None
+
+
+def _error_message(e: APIStatusError) -> str:
+    """Gemini のエラー本文から message だけを取り出す（本文は配列のこともある）。"""
+    body = e.body
+    if isinstance(body, list) and body:
+        body = body[0]
+    if isinstance(body, dict):
+        err = body.get("error", body)
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])[:200]
+    return str(e)[:200]

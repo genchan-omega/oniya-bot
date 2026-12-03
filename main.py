@@ -748,7 +748,8 @@ def main() -> None:
     # 再デプロイ後もこの件数が0に戻らなければ、ボリュームにデータが残っている
     log.info("保存されている件数: %s", ", ".join(f"{k} {v}" for k, v in store.counts().items()))
     deepseek = DeepSeek(api_key, store, load_llm_config(), load_profile(PROFILE))
-    vision = Vision(os.getenv("GEMINI_API_KEY") or None, os.getenv("GEMINI_MODEL", "gemini-flash-latest"))
+    models = [m.strip() for m in os.getenv("GEMINI_MODELS", "").split(",") if m.strip()]
+    vision = Vision(os.getenv("GEMINI_API_KEY") or None, models or None)
     log.info("画像の読み取り: %s", f"オン（{vision.model}）" if vision.enabled else "オフ（GEMINI_API_KEY が未設定）")
     create_bot(deepseek, store, vision).run(token, log_handler=None)
 
