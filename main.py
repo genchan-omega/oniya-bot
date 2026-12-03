@@ -68,8 +68,8 @@ CONTEXT_KEEP = int(os.getenv("CONTEXT_KEEP", "30"))
 CONVERSATION_TIMEOUT = int(os.getenv("CONVERSATION_TIMEOUT", "600"))  # 秒
 # メンションなしの発言は、続けて書かれるのを少し待ってから判定する（最後の発言にだけ返事をするため）
 JUDGE_DELAY = float(os.getenv("JUDGE_DELAY", "1.5"))
-# どの発言に返事をするか。mention: メンション・bot への返信だけ（既定） / auto: 名前で呼ばれた発言や会話中の発言も判定する
-REPLY_MODE = os.getenv("REPLY_MODE", "mention").strip().lower()
+# どの発言に返事をするか。auto: 名前で呼ばれた発言や会話中の発言も判定する（既定） / mention: メンション・bot への返信だけ
+REPLY_MODE = os.getenv("REPLY_MODE", "auto").strip().lower()
 if REPLY_MODE not in {"mention", "auto"}:
     raise SystemExit(f"REPLY_MODE は mention か auto にしてください（今の値: {REPLY_MODE}）")
 TDNET_POLL_MIN = int(os.getenv("TDNET_POLL_MIN", "10"))  # TDnet の適時開示を取り込む間隔（分）。0 で取り込まない

@@ -4,8 +4,8 @@ DeepSeek API を使って返事をする Discord bot。
 
 ## 動き方
 
-- bot へのメンション、または bot のメッセージへの返信にだけ返事をする（`REPLY_MODE=mention`、既定）。
-- `REPLY_MODE=auto` にすると、次の4つ（名前・会話中・`proactive`・`JUDGE_DELAY`）も働く。メンションのない発言も DeepSeek に判定させて返事をする。
+- bot へのメンション、または bot のメッセージへの返信で会話が始まる。
+- `REPLY_MODE=auto`（既定）では、次の4つ（名前・会話中・`proactive`・`JUDGE_DELAY`）も働き、メンションのない発言も DeepSeek に判定させて返事をする。`REPLY_MODE=mention` にすると、メンションと bot への返信にだけ返事をする。
 - （auto）メンションがなくても bot の名前（人格の名前、Discord 上の表示名）が書かれていれば、bot に話しかけているかを DeepSeek に判定させる。
 - （auto）会話中は、メンションがなくても、返事が必要なメッセージかを DeepSeek に判定させて返事をする。
 - （auto）`/channel proactive:True` にしたチャンネルでは、会話中でなくても全ての発言を判定し、邪魔になる場合（人間同士のやり取り、相づち、書いている途中など）以外は返事をする（`prompts/JUDGE_PROACTIVE.md`）。
