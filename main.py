@@ -67,7 +67,11 @@ CONTEXT_MAX = int(os.getenv("CONTEXT_MAX", "60"))
 CONTEXT_KEEP = int(os.getenv("CONTEXT_KEEP", "30"))
 CONVERSATION_TIMEOUT = int(os.getenv("CONVERSATION_TIMEOUT", "600"))  # 秒
 # メンションなしの発言は、続けて書かれるのを少し待ってから判定する（最後の発言にだけ返事をするため）
-JUDGE_DELAY = float(os.getenv("JUDGE_DELAY", "4"))
+JUDGE_DELAY = float(os.getenv("JUDGE_DELAY", "1.5"))
+# どの発言に返事をするか。mention: メンション・bot への返信だけ（既定） / auto: 名前で呼ばれた発言や会話中の発言も判定する
+REPLY_MODE = os.getenv("REPLY_MODE", "mention").strip().lower()
+if REPLY_MODE not in {"mention", "auto"}:
+    raise SystemExit(f"REPLY_MODE は mention か auto にしてください（今の値: {REPLY_MODE}）")
 TDNET_POLL_MIN = int(os.getenv("TDNET_POLL_MIN", "10"))  # TDnet の適時開示を取り込む間隔（分）。0 で取り込まない
 TDNET_HOURS = (7, 24)  # 取り込む時間帯（時）。開示はほとんどこの時間に出る
 ALERT_MAX_AGE_SEC = 3 * 3600  # これより古い開示は、新しく取り込んでも知らせない（初回の取り込みで大量に送らないため）
@@ -103,7 +107,8 @@ def load_llm_config() -> LLMConfig:
         max_tokens=int(os.getenv("MAX_TOKENS", "16384")),
         max_continuations=int(os.getenv("MAX_CONTINUATIONS", "3")),
         reply_max_chars=int(os.getenv("REPLY_MAX_CHARS", "1800")),
-        thinking=_bool_env("THINKING", True),
+        thinking={"true": "on", "1": "on", "yes": "on", "false": "off", "0": "off", "no": "off"}.get(
+            os.getenv("THINKING", "auto").strip().lower(), os.getenv("THINKING", "auto").strip().lower()),
         web_search=_bool_env("WEB_SEARCH", True),
     )
 
@@ -516,16 +521,18 @@ class OniyaBot(discord.Client):
             done += '"ok": true' in result
         return done
 
-    async def generate(self, state: ChannelState, conversation: list[LoggedMessage], ctx: ToolContext) -> str:
+    async def generate(
+        self, state: ChannelState, conversation: list[LoggedMessage], ctx: ToolContext, think: bool | None = None,
+    ) -> str:
         try:
-            text = await self.deepseek.answer(conversation, ctx)
+            text = await self.deepseek.answer(conversation, ctx, think=think)
         except OpenAIError as e:
             log.exception("DeepSeek API の呼び出しに失敗しました")
             return describe_api_error(e)
         state.extend(conversation[-1].created_at if conversation else int(time.time()))
         return text
 
-    async def respond(self, message: discord.Message, state: ChannelState) -> None:
+    async def respond(self, message: discord.Message, state: ChannelState, think: bool | None = None) -> None:
         conversation = self.conversation(state, message.channel.id, message.id)
         ctx = ToolContext(
             guild_id=state.guild_id, channel_id=message.channel.id,
@@ -533,7 +540,7 @@ class OniyaBot(discord.Client):
             participants={m.author_name: m.author_id for m in conversation if not m.is_bot},
         )
         async with message.channel.typing():
-            text = await self.generate(state, conversation, ctx)
+            text = await self.generate(state, conversation, ctx, think)
         chunks = split_message(text)
         # 返事をする発言がチャンネルの最新なら、どれへの返事か明らかなので返信を付けずに送る。
         # 考えている間に別の発言が来ていたら、どれへの返事か分かるように返信で送る。
@@ -814,6 +821,8 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
             return  # 発言できないチャンネルでは、名前を呼ばれても判定しない（判定の料金がむだになるため）
 
         addressed = bot.is_addressed(message)
+        if REPLY_MODE == "mention" and not addressed:
+            return  # メンション・bot への返信以外には返事をしない（REPLY_MODE=auto で下の判定が動く）
         state = bot.state(message.channel.id, message.guild.id if message.guild else 0)
         proactive = store.is_proactive(message.channel.id)
         # メンションも返信もない発言は、次のどれかのときだけ判定する。それ以外は返事をしない
@@ -823,11 +832,13 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         if not addressed and not (proactive or state.is_active() or bot.calls_name(message)):
             return
 
-        if not addressed:
+        # 名前で呼ばれた発言は待たずに判定する。それ以外は、続けて書かれる発言をまとめるため少し待つ
+        named = not addressed and bot.calls_name(message)
+        if not addressed and not named:
             await asyncio.sleep(JUDGE_DELAY)
         async with state.lock:
             await bot.backfill(message.channel, message.channel.id)
-            if not addressed and bot.newer_human_message(message.channel.id, message.id):
+            if not addressed and not named and bot.newer_human_message(message.channel.id, message.id):
                 return  # 後から来た発言の方で、まとめて判定する
             await bot.read_images(message)  # 画像は書き起こして、判定・返事の前に発言の記録へ書き足す
             ref = message.reference.resolved if message.reference else None
@@ -837,15 +848,15 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
                 await bot.respond(message, state)
                 return
             try:
-                reply, end = await bot.deepseek.should_reply(
+                reply, end, think = await bot.deepseek.should_reply(
                     bot.conversation(state, message.channel.id, message.id), proactive=proactive
                 )
             except OpenAIError:
                 log.exception("返事の要否の判定に失敗しました")
                 return
-            log.info("判定 channel=%s reply=%s end=%s", message.channel.id, reply, end)
+            log.info("判定 channel=%s reply=%s end=%s think=%s", message.channel.id, reply, end, think)
             if reply:
-                await bot.respond(message, state)
+                await bot.respond(message, state, think=think)
             elif end:
                 await bot.end_conversation(state, message.channel.id)
 

@@ -37,7 +37,8 @@ class LLMConfig:
     max_continuations: int = 3
     max_tool_rounds: int = 8
     reply_max_chars: int = 1800  # 返事の最大文字数。超えた分は打ち切る（0 なら打ち切らない）
-    thinking: bool = True  # 考えてから答えるモード。返事の要否の判定と要約では常にオフ
+    # 考えてから答えるモード: "auto"（発言の中身で切り替える）/ "on" / "off"。返事の要否の判定と要約では常にオフ
+    thinking: str = "auto"
     web_search: bool = True
     fact_limit: int = 100  # システムの指示に入れる記憶の最大件数
     summary_limit: int = 10  # システムの指示に入れる過去の会話の要約の最大件数
@@ -50,6 +51,31 @@ FINAL_ANSWER_NOTE = (
     "これ以上、関数は使えません。ここまでに得た情報だけで、質問に答えてください。"
     "分からなかった部分は、分からなかったと一言で書いてください。関数呼び出しの記法は書かないでください。"
 )
+
+
+# thinking を自動で切り替えるときに、オンにする手がかり（調べもの・計算・判断が要りそうな発言）
+THINK_WORDS = re.compile(
+    r"調べ|教えて|計算|まとめ|比較|分析|洗い出|見込み|予想|理由|なぜ|何で|なんで|どうして|どうやって|どうすれば|方法|違い|"
+    r"おすすめ|判断|確認して|検索|逆日歩|権利|クロス|優待|配当|銘柄|株価|開示|決算|現渡|一般信用|制度信用|"
+    r"リマインド|予定|登録|記録|取り消|削除|消して|全部|すべて|チャンネル|スキル|ブリーフィング|https?://"
+)
+STOCK_CODE = re.compile(r"(?<!\d)\d{4}(?!\d)")
+THINK_MIN_CHARS = 60  # これより長い発言は thinking をオンにする
+
+
+def needs_thinking(text: str) -> tuple[bool, str]:
+    """発言の中身から、thinking を使うべきかを決める（短い雑談はオフにして速く返す）。(使うか, 理由)。"""
+    body = text.split("[画像の内容]")[0].strip()
+    if "[画像の内容]" in text:
+        return True, "画像つき"
+    if len(body) >= THINK_MIN_CHARS:
+        return True, f"長い発言（{len(body)}字）"
+    m = THINK_WORDS.search(body)
+    if m:
+        return True, f"「{m.group(0)}」"
+    if STOCK_CODE.search(body):
+        return True, "銘柄コードらしい数字"
+    return False, "短い雑談"
 
 
 CUT_NOTE = "\n\n（長くなったので、ここで切りました。続きが必要なら「続き」と言ってください）"
@@ -258,9 +284,17 @@ class DeepSeek:
         except Exception:
             log.exception("使用量を記録できませんでした")
 
+    def _use_thinking(self, think: bool | None) -> bool:
+        """THINKING が on / off ならそれに従い、auto なら呼び出し側の判断（なければオン）に従う。"""
+        if self.cfg.thinking == "on":
+            return True
+        if self.cfg.thinking == "off":
+            return False
+        return True if think is None else think
+
     async def _create(
         self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None, beta: bool = False,
-        kind: str = "reply",
+        kind: str = "reply", think: bool | None = None,
     ) -> Any:
         kwargs: dict[str, Any] = {}
         if tools:
@@ -269,7 +303,7 @@ class DeepSeek:
             model=self.cfg.model,
             messages=messages,
             max_tokens=self.cfg.max_tokens,
-            extra_body={"thinking": {"type": "enabled" if self.cfg.thinking else "disabled"}},
+            extra_body={"thinking": {"type": "enabled" if self._use_thinking(think) else "disabled"}},
             **kwargs,
         )
         choice = res.choices[0]
@@ -284,17 +318,21 @@ class DeepSeek:
         return choice
 
     # ---- 回答 ----
-    async def answer(self, conversation: list[LoggedMessage], ctx: ToolContext) -> str:
+    async def answer(self, conversation: list[LoggedMessage], ctx: ToolContext, *, think: bool | None = None) -> str:
         """会話の最後の発言への返事を生成する。関数の呼び出しを処理し、出力上限で止まった場合は続きを生成する。"""
         messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt(ctx)}]
         server = self.server_prompt(ctx)
         if server:
             messages.append({"role": "system", "content": server})
         messages.append({"role": "user", "content": build_conversation(conversation, self.store, self.name)})
-        return await self._complete(messages, ctx, self._tool_defs())
+        if think is None and self.cfg.thinking == "auto" and conversation:
+            think, why = needs_thinking(conversation[-1].content)
+            log.info("thinking=%s（%s）", "オン" if think else "オフ", why)
+        return await self._complete(messages, ctx, self._tool_defs(), think=think)
 
     async def _complete(
-        self, messages: list[dict[str, Any]], ctx: ToolContext, tools: list[dict[str, Any]], *, kind: str = "reply"
+        self, messages: list[dict[str, Any]], ctx: ToolContext, tools: list[dict[str, Any]], *, kind: str = "reply",
+        think: bool | None = None,
     ) -> str:
         """関数の呼び出しを繰り返して回答を作る。出力上限で止まった場合は続きを生成する。
 
@@ -304,7 +342,7 @@ class DeepSeek:
         tool_log: list[str] = []  # 続きの生成で使う、関数の実行結果の記録
         choice = None
         for _ in range(self.cfg.max_tool_rounds):
-            choice = await self._create(messages, tools=tools, kind=kind)
+            choice = await self._create(messages, tools=tools, kind=kind, think=think)
             calls = choice.message.tool_calls or []
             if not calls:
                 break
@@ -316,13 +354,13 @@ class DeepSeek:
         else:
             # 関数の呼び出しが上限回数まで続いた場合は、関数なしで答えさせる
             log.warning("関数の呼び出しが %d 回続いたため、関数なしで答えさせます", self.cfg.max_tool_rounds)
-            choice = await self._create([*messages, {"role": "system", "content": FINAL_ANSWER_NOTE}], tools=None, kind=kind)
+            choice = await self._create([*messages, {"role": "system", "content": FINAL_ANSWER_NOTE}], tools=None, kind=kind, think=think)
 
         text = choice.message.content or ""
         if TOOL_MARKUP.search(text):
             # モデルが関数呼び出しを文字として書いてしまった場合は、関数なしでもう一度答えさせる
             log.warning("回答に関数呼び出しの記法が含まれていたため、答え直させます")
-            retry = await self._create([*messages, {"role": "system", "content": FINAL_ANSWER_NOTE}], tools=None, kind=kind)
+            retry = await self._create([*messages, {"role": "system", "content": FINAL_ANSWER_NOTE}], tools=None, kind=kind, think=think)
             text = strip_tool_markup(retry.message.content or "")
             choice = retry
             if not text:
@@ -339,7 +377,7 @@ class DeepSeek:
                 break  # どうせ打ち切るので、続きは生成しない（トークンのむだ）
             try:
                 cont = await self._create(
-                    [*cont_base, {"role": "assistant", "content": text, "prefix": True}], tools=None, beta=True, kind=kind
+                    [*cont_base, {"role": "assistant", "content": text, "prefix": True}], tools=None, beta=True, kind=kind, think=think
                 )
             except APIStatusError as e:
                 log.warning("続きの生成に失敗しました (%s): %s", e.status_code, e.message)
@@ -356,8 +394,10 @@ class DeepSeek:
             log.info("返事が長すぎるため打ち切りました: %d字 → %d字", len(text.strip()), len(clipped))
         return clipped or "(空の応答)"
 
-    async def should_reply(self, conversation: list[LoggedMessage], *, proactive: bool = False) -> tuple[bool, bool]:
-        """メンションされていない最後の発言に返事をすべきかを判定する。(reply, end) を返す。
+    async def should_reply(self, conversation: list[LoggedMessage], *, proactive: bool = False) -> tuple[bool, bool, bool]:
+        """メンションされていない最後の発言に返事をすべきかを判定する。(reply, end, think) を返す。
+
+        think は、返事に thinking（考えてから答えるモード）を使うべきか。
 
         proactive が True のチャンネルでは、邪魔になる場合以外は返事をする判定（JUDGE_PROACTIVE.md）を使う。
         """
@@ -367,7 +407,7 @@ class DeepSeek:
                 {"role": "system", "content": load(PROMPTS_DIR / ("JUDGE_PROACTIVE.md" if proactive else "JUDGE.md"), name=self.name)},
                 {"role": "user", "content": build_conversation(conversation, self.store, self.name)},
             ],
-            max_tokens=50,
+            max_tokens=60,
             response_format={"type": "json_object"},
             extra_body={"thinking": {"type": "disabled"}},
         )
@@ -376,8 +416,8 @@ class DeepSeek:
             data = json.loads(res.choices[0].message.content or "{}")
         except json.JSONDecodeError:
             log.warning("判定の出力を読めませんでした: %r", res.choices[0].message.content)
-            return False, False
-        return bool(data.get("reply")), bool(data.get("end"))
+            return False, False, False
+        return bool(data.get("reply")), bool(data.get("end")), bool(data.get("think"))
 
     async def summarize(self, conversation: list[LoggedMessage]) -> str | None:
         """会話を要約する。残す価値がなければ None を返す。"""

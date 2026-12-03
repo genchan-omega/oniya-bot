@@ -303,7 +303,7 @@ class Dashboard:
         ])
         status = [
             ("ログイン", str(bot.user) if bot.user else "未接続"),
-            ("モデル", f"{bot.deepseek.cfg.model}（thinking {'オン' if bot.deepseek.cfg.thinking else 'オフ'}）"),
+            ("モデル", f"{bot.deepseek.cfg.model}（thinking {dict(auto='自動', on='オン', off='オフ').get(bot.deepseek.cfg.thinking, bot.deepseek.cfg.thinking)}）"),
             ("人格", bot.deepseek.name),
             ("画像の読み取り", bot.vision.model if bot.vision.enabled else "オフ"),
             ("サーバー", ", ".join(g.name for g in bot.guilds) or "なし"),
