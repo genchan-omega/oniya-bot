@@ -29,7 +29,7 @@ REPO_DIR = Path(__file__).resolve().parent
 CHECK_IMPORTS = "import main, llm, store, tools, market, market_calendar, investjp_parse, prompts, vision, updater"
 STEP_TIMEOUT = 600  # 1つの手順を待つ秒数（ラズパイの uv sync は時間がかかることがある）
 OUTPUT_MAX_CHARS = 1500
-RESTART_NOTE_MAX_AGE = 900  # 再起動のメモをこの秒数より古ければ捨てる（何かで起動が大きく遅れた場合など）
+RESTART_NOTE_MAX_AGE = 840  # 再起動のメモをこの秒数より古ければ捨てる（/update の interaction のトークンは15分で切れるため）
 
 
 @dataclass
@@ -124,9 +124,13 @@ async def _sync_and_check(uv: str) -> tuple[str, str] | None:
 
 
 def save_restart_note(path: Path, **note: object) -> None:
-    """再起動の前に、どこで /update されたかを書き残す（起動し直したあと、そのチャンネルで一言送るため）。"""
+    """再起動の前に、/update の返事に使う情報を書き残す（起動し直したあと、本人にだけ一言送るため）。
+
+    interaction のトークンを含むので、本人だけが読めるファイルにする（15分で無効になり、読んだら消す）。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({**note, "at": int(time.time())}, ensure_ascii=False))
+    path.chmod(0o600)
 
 
 def pop_restart_note(path: Path) -> dict | None:

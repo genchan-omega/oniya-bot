@@ -18,7 +18,7 @@ import os
 import subprocess
 import time
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
@@ -117,10 +117,12 @@ class Dashboard:
         self.jwks = jwt.PyJWKClient(f"https://{cfg.team_domain}/cdn-cgi/access/certs", lifespan=3600) if cfg.team_domain else None
         self.balance: tuple[float, Any] = (0.0, None)
         self.avatar: str | None = None  # 右上に出す、bot の持ち主の Discord のアイコン
+        self.owner_name: str | None = None
         self.avatar_checked = 0.0
         app = web.Application(middlewares=[self.auth])
         app.add_routes([
-            web.get("/", self.overview),
+            web.get("/", self.home),
+            web.get("/overview", self.overview),
             web.get("/usage", self.usage),
             web.get("/logs", self.logs),
             web.get("/skills", self.skills_page),
@@ -175,6 +177,7 @@ class Dashboard:
             app = await self.bot.application_info()
             owner = app.team.owner if app.team and app.team.owner else app.owner
             self.avatar = owner.display_avatar.url if owner else None
+            self.owner_name = (getattr(owner, "global_name", None) or getattr(owner, "name", None)) if owner else None
         except Exception:
             log.debug("持ち主のアイコンを取れませんでした", exc_info=True)
         return self.avatar
@@ -188,6 +191,71 @@ class Dashboard:
             email=str(request.get("email") or ""), avatar=await self.owner_avatar(), online=online, status_text=status,
         )
         return web.Response(text=doc, content_type="text/html")
+
+    # ---- ホーム ----
+    async def home(self, request: web.Request) -> web.Response:
+        applog.handler.flush_to(self.store)
+        bot, db = self.bot, self.store.db
+        await self.owner_avatar()
+        now = self.store.now()
+        greet = "おはよう" if 4 <= now.hour < 11 else "こんにちは" if now.hour < 18 else "こんばんは"
+        who = f"、{self.owner_name}" if self.owner_name else ""
+        up = int(time.time() - bot.started_at)
+        uptime = f"{up // 86400}日{up % 86400 // 3600}時間" if up >= 86400 else f"{up // 3600}時間{up % 3600 // 60}分"
+        online = bot.user is not None and bot.latency == bot.latency
+        today = now.strftime("%Y-%m-%d")
+        usage_today = [r for r in self.store.usage_by_day(2) if r["day"] == today]
+        calls = sum(r["calls"] for r in usage_today)
+        tokens = sum((r["input"] or 0) + (r["output"] or 0) for r in usage_today)
+        errors = db.execute("SELECT COUNT(*) FROM app_logs WHERE level IN ('ERROR','CRITICAL') AND at >= ?",
+                            (time.time() - 86400,)).fetchone()[0]
+        crosses = db.execute("SELECT * FROM crosses WHERE status IN ('planned','open') ORDER BY last_cum_date").fetchall()
+        soon = (now.date() + timedelta(days=30)).isoformat()
+        benefits_soon = db.execute("SELECT COUNT(*) FROM benefits WHERE status = 'active' AND expires_on IS NOT NULL AND expires_on <= ?",
+                                   (soon,)).fetchone()[0]
+        reminders = db.execute("SELECT text, due_at, mode FROM reminders WHERE active = 1 ORDER BY due_at LIMIT 5").fetchall()
+        hero = f"""<section class=hero><h2>{greet}{esc(who)}</h2>
+<p>{esc(bot.deepseek.name)} bot は {'動いています' if online else '止まっています'}（起動して {esc(uptime)}）。</p>
+<div class=pills><span class=pill><span class="dot {'ok' if online else 'ng'}"></span>{'オンライン' if online else 'オフライン'}</span>
+<span class=pill>{icon("bolt", 13)} 今日 {fmt_int(calls)} 回</span><span class=pill>コード {esc(self.commit)}</span></div></section>"""
+        kpis = "".join([
+            kpi("今日のトークン", fmt_int(tokens), sub=f"{fmt_int(calls)} 回の呼び出し", icon_name="bolt"),
+            kpi("クロス中・予定", fmt_int(len(crosses)), icon_name="swap"),
+            kpi("30日以内に期限の優待", fmt_int(benefits_soon), icon_name="gift"),
+            kpi("24時間のエラー", fmt_int(errors), icon_name="alert", tone="err" if errors else ""),
+        ])
+        # 次にあること: リマインダーと、クロスの権利付最終日・権利落ち日を時刻順に
+        events: list[tuple[str, str]] = []
+        for r in reminders:
+            label = "タスク" if r["mode"] == "task" else "リマインダー"
+            events.append((self.store.fmt(r["due_at"]) or "", f"<span class=badge>{label}</span> {esc(r['text'][:80])}"))
+        for c in crosses:
+            name = f"{esc(c['user_name'])} の <b>{esc(c['code'])}</b> {esc(c['company'] or '')}"
+            if c["last_cum_date"] >= now.date().isoformat():
+                events.append((c["last_cum_date"], f"<span class='badge planned'>権利付最終日</span> {name}"))
+            if c["status"] == "open" and c["ex_date"] >= now.date().isoformat():
+                events.append((c["ex_date"], f"<span class='badge open'>現渡し</span> {name}"))
+        events.sort(key=lambda e: e[0])
+        upnext = ("<ul class=upnext>" + "".join(f"<li><span class=when>{esc(w[:16])}</span><span class=what>{t}</span></li>"
+                                                 for w, t in events[:6]) + "</ul>") if events else empty("予定はありません")
+        n_skills = len(skills.load_all())
+        tiles = [
+            ("/overview", "gauge", "概要", "状態、残高、警告、次の予定をまとめて見る", f"エラー <strong>{fmt_int(errors)}</strong> 件（24時間）"),
+            ("/usage", "chart", "使用量", "DeepSeek と Gemini の呼び出しとトークン数", f"今日 <strong>{fmt_int(tokens)}</strong> トークン"),
+            ("/logs", "terminal", "ログ", "bot の動きとエラーを新しい順に", "絞り込み・検索できる"),
+            ("/data", "database", "データ", "クロス・優待・リマインダー・監視銘柄", f"クロス <strong>{len(crosses)}</strong> 件"),
+            ("/skills", "sparkles", "スキル", "決まった作業の手順書と基礎知識", f"<strong>{n_skills}</strong> 個"),
+            ("/prompts", "file", "プロンプト", "人格と共通の指示のファイル", "Markdown で表示"),
+            ("/tools", "wrench", "ツール", "bot が使える関数の一覧と説明", f"<strong>{len(TOOL_DEFS)}</strong> 個"),
+        ]
+        tile_html = "".join(
+            f'<a class=tile href="{href}"><span class=ti>{icon(ic, 19)}</span><b>{esc(title)}</b><p>{esc(desc)}</p><span class=stat>{stat}</span></a>'
+            for href, ic, title, desc, stat in tiles
+        )
+        body = f"""{hero}<div class=kpis>{kpis}</div>
+<div class=section-title>メニュー</div><div class=tiles>{tile_html}</div>
+{card("次にあること", upnext, icon_name="calendar", extra='<a class=more href="/data#reminders">すべて →</a>')}"""
+        return await self.page(request, "ホーム", f"{bot.deepseek.name} bot console", body)
 
     # ---- 概要 ----
     async def deepseek_balance(self) -> Any:

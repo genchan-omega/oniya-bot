@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import tasks
@@ -357,21 +358,25 @@ class OniyaBot(discord.Client):
         return any(m.id > message_id and not m.is_bot for m in self.store.recent_messages(channel_id, 10))
 
     async def announce_back(self, note: dict) -> None:
-        try:
-            channel = self.get_channel(int(note["channel_id"])) or await self.fetch_channel(int(note["channel_id"]))
-        except (discord.DiscordException, KeyError, ValueError):
-            log.warning("再起動の知らせを送るチャンネルが見つかりません: %s", note)
-            return
-        if not self.can_speak(channel):  # type: ignore[arg-type]
-            return
+        """/update を打った本人にだけ見える返事（ephemeral）で、戻ってきたことを知らせる。
+
+        /update の interaction のトークン（15分有効）で、Discord の followup の Webhook に送る。
+        """
         took = max(0, int(time.time()) - int(note.get("at", 0)))
         if note.get("old") and note.get("new") and note["old"] != note["new"]:
             text = f"戻ったぞ。`{note['old']}` → `{note['new']}` で動いてる（再起動に{took}秒）"
         else:
             text = f"再起動して戻ったぞ（{took}秒）"
+        app_id, token = note.get("application_id"), note.get("token")
+        if not (app_id and token):
+            return
+        url = f"https://discord.com/api/v10/webhooks/{int(app_id)}/{token}"
         try:
-            await channel.send(text)  # type: ignore[union-attr]
-        except discord.DiscordException:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
+                async with s.post(url, json={"content": text, "flags": 64}) as r:  # 64 = 本人にだけ見える
+                    if r.status >= 300:
+                        log.warning("再起動の知らせを送れませんでした: HTTP %s", r.status)
+        except (aiohttp.ClientError, asyncio.TimeoutError):
             log.exception("再起動の知らせを送れませんでした")
 
     def can_speak(self, channel: discord.abc.Messageable) -> bool:
@@ -967,13 +972,14 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
                 lines.append(f"```\n{result.output}\n```")
             restarting = result.ok and (result.changed or restart)
             if restarting:
-                lines.append("再起動します。戻ったらこのチャンネルで知らせます。")
+                lines.append("再起動します。戻ったら、ここ（あなたにだけ見える返事）で知らせます。")
             log.info("/update by %s: %s %s→%s", interaction.user, result.message, result.old, result.new)
             for chunk in split_message("\n".join(lines)):
                 await interaction.followup.send(chunk, ephemeral=True)
             if restarting:
-                updater.save_restart_note(RESTART_NOTE, channel_id=interaction.channel_id,
-                                          old=result.old, new=result.new or result.old)
+                # 戻ってきたら本人にだけ知らせるため、interaction のトークン（15分有効）を残す
+                updater.save_restart_note(RESTART_NOTE, application_id=interaction.application_id,
+                                          token=interaction.token, old=result.old, new=result.new or result.old)
                 bot.restart_requested = True
                 await bot.close()
 
