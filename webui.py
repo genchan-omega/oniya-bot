@@ -65,7 +65,7 @@ def esc(value: Any) -> str:
 
 
 def layout(*, title: str, subtitle: str, path: str, body: str, bot_name: str, email: str,
-           avatar: str | None, online: bool, status_text: str) -> str:
+           avatar: str | None, online: bool, status_text: str, brand_img: str | None = None) -> str:
     def is_on(href: str) -> bool:
         return path == href or (href != "/" and path.startswith(href))
 
@@ -79,6 +79,12 @@ def layout(*, title: str, subtitle: str, path: str, body: str, bot_name: str, em
     )
     avatar_html = (f'<img class="avatar" src="{esc(avatar)}" alt="" referrerpolicy="no-referrer">' if avatar
                    else '<span class="avatar ph"></span>')
+
+    def brand(uid: str) -> str:
+        """左上の画像。bot の Discord のアイコンがあればそれ、なければロゴのマーク。"""
+        if brand_img:
+            return f'<img class="mark brandimg" src="{esc(brand_img)}" alt="" referrerpolicy="no-referrer">'
+        return logo(uid)
     return f"""<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b0a12"><title>{esc(title)} · {esc(bot_name)} console</title>
@@ -86,13 +92,13 @@ def layout(*, title: str, subtitle: str, path: str, body: str, bot_name: str, em
 <style>{CSS}</style></head>
 <body>
 <aside class="side">
-  <a class="brand" href="/">{logo('side')}<span class="word"><b>{esc(bot_name)}</b><small>bot console</small></span></a>
+  <a class="brand" href="/">{brand('side')}<span class="word"><b>{esc(bot_name)}</b><small>bot console</small></span></a>
   <nav class="nav">{nav}</nav>
   <div class="side-foot"><span class="dot {'ok' if online else 'ng'}"></span>{esc(status_text)}</div>
 </aside>
 <div class="main">
   <header class="top">
-    <a class="brand mini" href="/">{logo('top')}</a>
+    <a class="brand mini" href="/">{brand('top')}</a>
     <div class="heading"><h1>{esc(title)}</h1><p>{esc(subtitle)}</p></div>
     <div class="me" title="{esc(email)}"><span class="pill"><span class="dot {'ok' if online else 'ng'}"></span>{'オンライン' if online else 'オフライン'}</span>{avatar_html}</div>
   </header>
@@ -218,6 +224,7 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .side{position:fixed;inset:0 auto 0 0;width:232px;padding:18px 14px;background:var(--bg2);border-right:1px solid var(--line);display:flex;flex-direction:column;gap:18px;z-index:5}
 .brand{display:flex;align-items:center;gap:10px;color:var(--fg);text-decoration:none!important;padding:4px 6px}
 .mark{width:36px;height:36px;flex:none;filter:drop-shadow(0 4px 12px rgba(124,92,255,.35))}
+.brandimg{width:40px;height:40px;border-radius:12px;object-fit:cover;filter:none;box-shadow:0 0 0 2px var(--bg2),0 0 0 4px var(--accent),0 6px 18px rgba(124,92,255,.35)}
 .word{display:flex;flex-direction:column;line-height:1.15}.word b{font-size:17px;letter-spacing:.02em}.word small{color:var(--muted);font-size:11px;letter-spacing:.12em;text-transform:uppercase}
 .nav{display:flex;flex-direction:column;gap:2px}
 .nav a{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:10px;color:var(--muted);font-weight:500;text-decoration:none}
@@ -234,10 +241,10 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;font-size:12px;color:var(--muted);background:var(--panel)}
 .avatar{width:36px;height:36px;border-radius:50%;object-fit:cover;border:2px solid var(--panel);box-shadow:0 0 0 2px var(--accent)}.avatar.ph{background:var(--soft)}
 .bottombar{display:none}
-.content{padding:24px 32px 64px;max-width:1280px;min-width:0}
+.content{padding:24px 32px 64px;min-width:0;max-width:2000px}
 /* カード */
 .grid{display:grid;gap:16px;margin-bottom:16px}.grid>*,.kpis>*,.tools>*,.split>*,.tiles>*{min-width:0}.g2{grid-template-columns:repeat(auto-fit,minmax(380px,1fr))}.g3{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:16px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);overflow:hidden;margin-bottom:16px}.grid .card{margin-bottom:0}
 .card-h{display:flex;align-items:center;gap:8px;padding:13px 18px;border-bottom:1px solid var(--line);color:var(--muted)}
 .card-h h2{margin:0;font-size:13.5px;color:var(--fg);font-weight:600}.card-h .more{margin-left:auto;font-size:12.5px}
@@ -274,7 +281,9 @@ th{color:var(--muted);font-weight:500;font-size:11.5px;letter-spacing:.04em;whit
 details summary{cursor:pointer;list-style:none}details summary::-webkit-details-marker{display:none}details summary:before{content:"▸ ";color:var(--muted)}details[open] summary:before{content:"▾ "}
 pre{white-space:pre-wrap;word-break:break-word;margin:8px 0 0;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}
 /* 2列（スキル・プロンプト） */
-.split{display:grid;grid-template-columns:260px minmax(0,1fr);gap:16px;align-items:start}
+.split{display:grid;grid-template-columns:280px minmax(0,1fr);gap:16px;align-items:start}
+.home-cols{display:grid;gap:0 20px;grid-template-columns:minmax(0,1fr)}.home-cols>*{min-width:0}
+@media (min-width:1500px){.split{grid-template-columns:320px minmax(0,1fr)}.home-cols{grid-template-columns:minmax(0,1.7fr) minmax(0,1fr)}}
 .list{display:flex;flex-direction:column;gap:2px;padding:8px}.list a{display:block;padding:8px 10px;border-radius:9px;color:var(--fg);text-decoration:none;word-break:break-all;font-size:13px}
 .list a small{display:block;color:var(--muted);font-size:11.5px;line-height:1.4}.list a:hover{background:var(--soft)}.list a.on{background:linear-gradient(90deg,rgba(124,92,255,.16),rgba(255,92,138,.08))}
 .list .group{padding:10px 10px 4px;color:var(--muted);font-size:11px;letter-spacing:.08em;text-transform:uppercase}
@@ -288,7 +297,8 @@ pre{white-space:pre-wrap;word-break:break-word;margin:8px 0 0;font:12.5px/1.6 ui
   background:radial-gradient(120% 140% at 0% 0%,rgba(124,92,255,.28),transparent 55%),radial-gradient(90% 120% at 100% 100%,rgba(255,92,138,.22),transparent 60%),var(--panel);box-shadow:var(--shadow)}
 .hero h2{margin:0 0 4px;font-size:24px;letter-spacing:.01em}.hero p{margin:0;color:var(--muted)}
 .hero .pills{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}.hero .pills .pill{display:inline-flex}
-.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;margin-bottom:16px}
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}
+@media (max-width:1250px){.tiles{grid-template-columns:repeat(3,minmax(0,1fr))}}
 .tile{display:flex;flex-direction:column;gap:6px;padding:16px 18px;border-radius:14px;border:1px solid var(--line);background:var(--panel);color:var(--fg);
   text-decoration:none!important;box-shadow:var(--shadow);transition:transform .15s,border-color .15s}
 .tile:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--accent) 50%,var(--line))}
@@ -300,7 +310,7 @@ pre{white-space:pre-wrap;word-break:break-word;margin:8px 0 0;font:12.5px/1.6 ui
 .upnext .what{min-width:0;overflow-wrap:anywhere}
 .section-title{margin:22px 0 10px;font-size:13px;color:var(--muted);letter-spacing:.06em}
 /* ツール */
-.tools{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
+.tools{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px}
 .tool{padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
 .tool h3{margin:0 0 4px;font-size:14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.tool p{margin:0 0 8px;color:var(--muted);font-size:13px}
 .params{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:3px;font-size:12.5px}.params code{font-size:12px}.params .req{color:var(--accent2)}

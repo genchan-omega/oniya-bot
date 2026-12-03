@@ -182,6 +182,12 @@ class Dashboard:
             log.debug("持ち主のアイコンを取れませんでした", exc_info=True)
         return self.avatar
 
+    def bot_avatar(self) -> str | None:
+        """左上に出す bot 自身の Discord のアイコン（未接続ならロゴのマーク）。"""
+        user = self.bot.user
+        avatar = getattr(user, "display_avatar", None)
+        return avatar.url if avatar is not None else None
+
     async def page(self, request: web.Request, title: str, subtitle: str, body: str) -> web.Response:
         bot = self.bot
         online = bot.user is not None and bot.latency == bot.latency
@@ -189,6 +195,7 @@ class Dashboard:
         doc = layout(
             title=title, subtitle=subtitle, path=request.path, body=body, bot_name=bot.deepseek.name,
             email=str(request.get("email") or ""), avatar=await self.owner_avatar(), online=online, status_text=status,
+            brand_img=self.bot_avatar(),
         )
         return web.Response(text=doc, content_type="text/html")
 
@@ -253,8 +260,8 @@ class Dashboard:
             for href, ic, title, desc, stat in tiles
         )
         body = f"""{hero}<div class=kpis>{kpis}</div>
-<div class=section-title>メニュー</div><div class=tiles>{tile_html}</div>
-{card("次にあること", upnext, icon_name="calendar", extra='<a class=more href="/data#reminders">すべて →</a>')}"""
+<div class=home-cols><div><div class=section-title>メニュー</div><div class=tiles>{tile_html}</div></div>
+<div><div class=section-title>次にあること</div>{card("", upnext)}</div></div>"""
         return await self.page(request, "ホーム", f"{bot.deepseek.name} bot console", body)
 
     # ---- 概要 ----
