@@ -19,6 +19,7 @@ import aiohttp
 import skills
 from market import ALERT_TAGS, MarketData, normalize_code
 from market_calendar import month_end, month_end_schedule, rights_schedule
+from quotes import Quotes
 from store import LoggedMessage, Rule, Store
 
 if TYPE_CHECKING:
@@ -44,6 +45,7 @@ TASK_TOOL_NAMES = {
     "web_search", "read_url", "search_messages", "list_reminders", "list_events",
     "create_reminder", "add_followup",
     # 株のデータは読むだけなので、予定の実行中（ブリーフィングなど）にも使える
+    "get_stock_quote", "get_market_overview",
     "get_stock_info", "get_gyakuhibu_history", "estimate_gyakuhibu", "get_rights_calendar",
     "list_disclosures", "read_disclosure", "list_watchlist", "list_benefits", "list_crosses", "query_db",
 }
@@ -224,6 +226,26 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "read_skill",
         "スキル（決まった作業の手順書）の本文を読む。システムの指示の「スキル」に並んでいる作業を頼まれたら、まずこれで手順を読んでから、その手順に従う。",
         {"name": {"type": "string", "description": "スキルの名前"}},
+        ["name"],
+    ),
+    _fn(
+        "save_skill",
+        "スキル（作業の手順書）を作る・書き直す。「〇〇するときはこうして」「このやり方をスキルにして」「次からは〇〇のサイトを見て」"
+        "のように、作業のやり方を決められたら使う。以後、その作業を頼まれると read_skill で読んで従う。"
+        "既存のスキルを直すときは read_skill で今の手順を読み、残す部分も含めた全文を渡す。",
+        {
+            "name": {"type": "string", "description": "英小文字・数字・ハイフンの名前（例: stock-price）。既存の名前なら上書き"},
+            "description": {"type": "string", "description": "何のスキルか（1行）"},
+            "when": {"type": "string", "description": "使う場面の例（「株価を聞かれたとき」など）"},
+            "body": {"type": "string", "description": "手順の本文（Markdown、4000字以内）。どの関数・サイトをどの順で使い、どう答えるかを具体的に"},
+            "always": {"type": "boolean", "description": "true なら毎回の指示に本文を入れる（短い決まりごとだけ。800字以内）。既定は false"},
+        },
+        ["name", "description", "body"],
+    ),
+    _fn(
+        "delete_skill",
+        "save_skill で作ったスキルを消す（最初から入っているスキルは消せない）。",
+        {"name": {"type": "string"}},
         ["name"],
     ),
     _fn("list_reminders", "このサーバーで有効なリマインダーと定期投稿の一覧を取得する。", {}, []),
@@ -424,6 +446,24 @@ TOOL_DEFS: list[dict[str, Any]] = [
     ),
     # ---- 株のデータ ----
     _fn(
+        "get_stock_quote",
+        "銘柄の今の株価を Yahoo!ファイナンスから取得する（現在値・前日比・始値・高値・安値・出来高・売買代金・PER・PBR・"
+        "配当利回り・信用買残／売残／倍率・年初来高値／安値・夜間PTS・直近10営業日の終値）。株価・値動き・相場観を話すときは、"
+        "Web 検索の古い記事より先にこれで今の値を確かめる。会社名しか分からなければ name で探せる。米国株はティッカー（NVDA など）。",
+        {
+            "code": {"type": "string", "description": "銘柄コード（7203、285A）または米国株のティッカー"},
+            "name": {"type": "string", "description": "コードが分からないときの会社名（例: キオクシア）"},
+        },
+        [],
+    ),
+    _fn(
+        "get_market_overview",
+        "今の市況を Yahoo!ファイナンスから取得する（日経平均・日経225先物・TOPIX連動ETF・ドル円・NYダウ・S&P500・"
+        "ナスダック・SOX指数・VIX・米10年金利の現在値・前日比・5営業日前比）。相場全体の話をするときに使う。",
+        {},
+        [],
+    ),
+    _fn(
         "get_stock_info",
         "銘柄の基本情報を invest-jp.net から取得する（信用区分、売買単位、優待の中身と権利日、配当、直近の逆日歩、"
         "株式分割、直近の適時開示）。銘柄や優待について答えるときは、Web 検索より先にこれを使う。",
@@ -527,6 +567,7 @@ class ToolRunner:
         self.api_key = api_key
         self.store = store
         self.market = MarketData(store, store.tz)
+        self.quotes = Quotes(store.tz)
         self.channels: ChannelSource | None = None  # main.py が設定する（Discord のチャンネルを読む口）
         self.llm: DeepSeek | None = None  # llm.py が設定する（analyze_channel で発言を読ませる）
         self._session: aiohttp.ClientSession | None = None
@@ -940,6 +981,18 @@ class ToolRunner:
             raise ValueError("そのスキルはありません。使えるスキル: " + "、".join(s.name for s in skills.load_all()))
         return {"name": skill.name, "手順": skill.body}
 
+    async def _t_save_skill(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        existed = skills.get(str(a["name"])) is not None
+        skill = skills.save(
+            str(a["name"]), str(a.get("description") or ""), str(a.get("when") or ""), str(a["body"]),
+            always=bool(a.get("always")),
+        )
+        log.info("スキル %s を%sしました（%s）", skill.name, "更新" if existed else "作成", ctx.user_name)
+        return {"ok": True, "name": skill.name, "updated": existed}
+
+    async def _t_delete_skill(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        return {"ok": True, "result": skills.delete(str(a["name"]))}
+
     # ---- 優待クロス ----
     def _cross_view(self, r: Any) -> dict[str, Any]:
         keys = ("id", "user_name", "code", "company", "shares", "broker", "short_type", "record_date",
@@ -1034,6 +1087,23 @@ class ToolRunner:
         return {"ok": True, "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
 
     # ---- 株のデータ ----
+    async def _t_get_stock_quote(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        code = str(a.get("code") or "").strip()
+        if not code:
+            name = str(a.get("name") or "").strip()
+            if not name:
+                raise ValueError("code か name を指定する")
+            found = await self.quotes.search(name)
+            if not found:
+                raise ValueError(f"「{name}」の銘柄が見つかりません。正式な会社名かコードで呼び直す")
+            code = found[0]
+            result = await self.quotes.quote(code)
+            return {**result, "ほかの候補": found[1:]} if len(found) > 1 else result
+        return await self.quotes.quote(code)
+
+    async def _t_get_market_overview(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        return {"取得時刻": self.store.now().strftime("%Y-%m-%d %H:%M"), "市況": await self.quotes.overview()}
+
     async def _t_get_stock_info(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         return self.market.stock_summary(await self.market.stock(a["code"]))
 

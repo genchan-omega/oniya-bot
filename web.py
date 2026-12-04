@@ -62,12 +62,12 @@ def enabled() -> bool:
 ROOT = Path(__file__).resolve().parent
 
 KIND_NAMES = {
-    "reply": "返事", "judge": "判定", "summary": "要約", "notes": "人物ノート", "checkin": "声かけ",
+    "reply": "返事", "judge": "判定", "plan": "事前判定", "summary": "要約", "notes": "人物ノート", "checkin": "声かけ",
     "benefits": "優待の読み取り", "task": "タスク", "analyze": "チャンネル分析", "vision": "画像の読み取り",
     "other": "その他",
 }
 KIND_COLORS = {
-    "reply": "#7c5cff", "judge": "#22c3ee", "summary": "#f59e0b", "notes": "#10b981", "checkin": "#ec4899",
+    "reply": "#7c5cff", "judge": "#22c3ee", "plan": "#38bdf8", "summary": "#f59e0b", "notes": "#10b981", "checkin": "#ec4899",
     "benefits": "#84cc16", "task": "#f97316", "analyze": "#a855f7", "vision": "#ff5c8a", "other": "#94a3b8",
 }
 TOOL_GROUPS = [
@@ -75,9 +75,9 @@ TOOL_GROUPS = [
     ("リマインダー・予定・声かけ", {"create_reminder", "create_recurring_post", "schedule_task", "list_reminders",
                               "cancel_reminder", "add_event", "list_events", "delete_event", "add_followup",
                               "list_followups", "cancel_followup", "set_followups_for_me"}),
-    ("チャンネル・スキル", {"list_channels", "read_channel", "analyze_channel", "read_skill"}),
+    ("チャンネル・スキル", {"list_channels", "read_channel", "analyze_channel", "read_skill", "save_skill", "delete_skill"}),
     ("優待・クロス", {"add_benefit", "list_benefits", "update_benefit", "add_cross", "list_crosses", "update_cross"}),
-    ("株のデータ", {"get_stock_info", "get_gyakuhibu_history", "estimate_gyakuhibu", "get_rights_calendar",
+    ("株のデータ", {"get_stock_quote", "get_market_overview", "get_stock_info", "get_gyakuhibu_history", "estimate_gyakuhibu", "get_rights_calendar",
                 "list_disclosures", "read_disclosure", "watch_stock", "unwatch_stock", "list_watchlist", "query_db"}),
     ("Web", {"web_search", "read_url"}),
 ]
@@ -441,18 +441,19 @@ class Dashboard:
         items = skills.load_all()
         sel = request.query.get("name") or (items[0].name if items else "")
         side = "".join(
-            f'<a href="/skills?name={quote(s.name)}" class="{"on" if s.name == sel else ""}">{esc(s.name)}<small>{esc(s.description)}</small></a>'
+            f'<a href="/skills?name={quote(s.name)}" class="{"on" if s.name == sel else ""}">{esc(s.name)}{" ✎" if s.user_made else ""}<small>{esc(s.description)}</small></a>'
             for s in items
         )
         cur = next((s for s in items if s.name == sel), None)
         if cur:
-            meta = (f"<div class=meta><span class=badge>{esc(cur.path.relative_to(ROOT))}</span></div>"
+            where = "会話で作ったスキル" if cur.user_made else str(cur.path.relative_to(ROOT))
+            meta = (f"<div class=meta><span class=badge>{esc(where)}</span></div>"
                     f"<p>{esc(cur.description)}</p>" + (f"<p class=muted>使う場面: {esc(cur.when)}</p>" if cur.when else ""))
             main = card(cur.name, meta + "<hr style='border:0;border-top:1px solid var(--line);margin:14px 0'>" + markdown(cur.body), icon_name="sparkles")
         else:
             main = card("", empty("スキルはありません"))
         body = f"<div class=split>{card('', f'<div class=list>{side}</div>', cls='flush')}{main}</div>"
-        return await self.page(request, "スキル", "決まった作業の手順書（skills/*.md）", body)
+        return await self.page(request, "スキル", "決まった作業の手順書（skills/*.md と、会話で作ったもの ✎）", body)
 
     def prompt_files(self) -> list[tuple[str, list[Path]]]:
         prof = PROFILES_DIR / self.bot.deepseek.profile.key

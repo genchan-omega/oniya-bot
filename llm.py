@@ -9,7 +9,7 @@ import asyncio
 import json
 import re
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from openai import APIStatusError, AsyncOpenAI
@@ -48,8 +48,9 @@ class LLMConfig:
 # 関数を渡していない呼び出しで関数を使おうとすると、本文に文字として出てくることがある。
 TOOL_MARKUP = re.compile(r"<[|｜]+\s*DSML\s*[|｜]+")
 FINAL_ANSWER_NOTE = (
-    "これ以上、関数は使えません。ここまでに得た情報だけで、質問に答えてください。"
-    "分からなかった部分は、分からなかったと一言で書いてください。関数呼び出しの記法は書かないでください。"
+    "関数を呼べる回数の上限に達しました。ここまでに得た情報だけで、質問に答えてください。"
+    "調べきれなかった部分は、何が残っているかを一言書き、「続きを調べて」と言われたら続ける、と添えてください。"
+    "関数がないとは書かないでください。関数呼び出しの記法は書かないでください。"
 )
 
 
@@ -61,6 +62,40 @@ THINK_WORDS = re.compile(
 )
 STOCK_CODE = re.compile(r"(?<!\d)\d{4}(?!\d)")
 THINK_MIN_CHARS = 60  # これより長い発言は thinking をオンにする
+# 相場の話らしい語（今の値動きが関わるので、事前の判定に回す）
+MARKET_WORDS = re.compile(
+    r"株|相場|市況|日経|TOPIX|ドル円|円安|円高|為替|金利|ダウ|ナスダック|S&P|SOX|指数|先物|寄り|引け|ストップ|"
+    r"暴落|急落|急騰|爆上|爆下|上げ|下げ|反発|反落|含み|損切|利確|決算|IPO|PTS|チャート|地合",
+    re.IGNORECASE,
+)
+PLAN_SKIP_MAX_CHARS = 20  # これ以下の短い雑談は、事前の判定をせずに thinking オフで返す
+PLAN_CONTEXT_MESSAGES = 8  # 事前の判定に渡す、直近の発言の数
+BRIEF_TIMEOUT = 8  # 直近の市況の取得を待つ秒数
+
+
+@dataclass
+class Plan:
+    """返事の前に決めること: thinking を使うか、直近の市況・銘柄の値を添えるか。"""
+
+    think: bool
+    market: bool = False
+    codes: list[str] = field(default_factory=list)
+    why: str = ""
+
+    @classmethod
+    def parse(cls, data: dict[str, Any], why: str = "") -> "Plan":
+        codes = [str(c).strip().upper() for c in data.get("codes") or [] if str(c).strip()][:3]
+        return cls(bool(data.get("think")), bool(data.get("market")) or bool(codes), codes, str(data.get("why") or why)[:60])
+
+
+def quick_plan(text: str) -> Plan | None:
+    """判定を呼ぶまでもない発言（短い雑談）なら、その場で決める。判定が要るなら None。"""
+    body = text.split("[画像の内容]")[0].strip()
+    if "[画像の内容]" in text or len(body) > PLAN_SKIP_MAX_CHARS:
+        return None
+    if THINK_WORDS.search(body) or MARKET_WORDS.search(body) or STOCK_CODE.search(body):
+        return None
+    return Plan(False, why="短い雑談")
 
 
 def needs_thinking(text: str) -> tuple[bool, str]:
@@ -318,17 +353,60 @@ class DeepSeek:
         return choice
 
     # ---- 回答 ----
-    async def answer(self, conversation: list[LoggedMessage], ctx: ToolContext, *, think: bool | None = None) -> str:
-        """会話の最後の発言への返事を生成する。関数の呼び出しを処理し、出力上限で止まった場合は続きを生成する。"""
+    async def plan(self, conversation: list[LoggedMessage]) -> Plan:
+        """返事の前に、thinking を使うか・直近の市況を添えるかを決める（短い雑談は判定を呼ばずに決める）。"""
+        if not conversation:
+            return Plan(False, why="会話なし")
+        quick = quick_plan(conversation[-1].content)
+        if quick is not None:
+            return quick
+        try:
+            res = await self.client.chat.completions.create(
+                model=self.cfg.model,
+                messages=[
+                    {"role": "system", "content": load(PROMPTS_DIR / "PLAN.md", name=self.name)},
+                    {"role": "user", "content": build_conversation(conversation[-PLAN_CONTEXT_MESSAGES:], self.store, self.name)},
+                ],
+                max_tokens=120,
+                response_format={"type": "json_object"},
+                extra_body={"thinking": {"type": "disabled"}},
+            )
+            self._record("plan", res)
+            return Plan.parse(json.loads(res.choices[0].message.content or "{}"))
+        except Exception as e:  # 判定に失敗しても返事は止めない（語の手がかりで決める）
+            log.warning("事前の判定に失敗しました: %s", e)
+            think, why = needs_thinking(conversation[-1].content)
+            return Plan(think, market=bool(MARKET_WORDS.search(conversation[-1].content)), why=why)
+
+    async def market_brief(self, plan: Plan) -> str:
+        """直近の市況と話題の銘柄の今の値。取れなければ空。"""
+        if not plan.market:
+            return ""
+        try:
+            return await asyncio.wait_for(self.tools.quotes.brief(plan.codes), BRIEF_TIMEOUT)
+        except Exception as e:
+            log.warning("直近の市況を取得できませんでした: %s", e)
+            return ""
+
+    async def answer(self, conversation: list[LoggedMessage], ctx: ToolContext, *, plan: Plan | None = None) -> str:
+        """会話の最後の発言への返事を生成する。関数の呼び出しを処理し、出力上限で止まった場合は続きを生成する。
+
+        plan（thinking を使うか、直近の市況を添えるか）が渡されなければ、ここで決める。
+        """
+        if plan is None:
+            plan = await self.plan(conversation)
+        log.info("thinking=%s 市況=%s 銘柄=%s（%s）", "オン" if self._use_thinking(plan.think) else "オフ",
+                 plan.market, ",".join(plan.codes) or "-", plan.why)
         messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt(ctx)}]
         server = self.server_prompt(ctx)
         if server:
             messages.append({"role": "system", "content": server})
-        messages.append({"role": "user", "content": build_conversation(conversation, self.store, self.name)})
-        if think is None and self.cfg.thinking == "auto" and conversation:
-            think, why = needs_thinking(conversation[-1].content)
-            log.info("thinking=%s（%s）", "オン" if think else "オフ", why)
-        return await self._complete(messages, ctx, self._tool_defs(), think=think)
+        content = build_conversation(conversation, self.store, self.name)
+        brief = await self.market_brief(plan)
+        if brief:  # 毎回変わる内容なので、キャッシュが効くよう最後に置く
+            content += "\n\n" + brief
+        messages.append({"role": "user", "content": content})
+        return await self._complete(messages, ctx, self._tool_defs(), think=plan.think)
 
     async def _complete(
         self, messages: list[dict[str, Any]], ctx: ToolContext, tools: list[dict[str, Any]], *, kind: str = "reply",
@@ -394,10 +472,10 @@ class DeepSeek:
             log.info("返事が長すぎるため打ち切りました: %d字 → %d字", len(text.strip()), len(clipped))
         return clipped or "(空の応答)"
 
-    async def should_reply(self, conversation: list[LoggedMessage], *, proactive: bool = False) -> tuple[bool, bool, bool]:
-        """メンションされていない最後の発言に返事をすべきかを判定する。(reply, end, think) を返す。
+    async def should_reply(self, conversation: list[LoggedMessage], *, proactive: bool = False) -> tuple[bool, bool, Plan]:
+        """メンションされていない最後の発言に返事をすべきかを判定する。(reply, end, plan) を返す。
 
-        think は、返事に thinking（考えてから答えるモード）を使うべきか。
+        plan は、返事に thinking を使うか・直近の市況を添えるか（PLAN.md と同じ決め方を、判定と一緒に行う）。
 
         proactive が True のチャンネルでは、邪魔になる場合以外は返事をする判定（JUDGE_PROACTIVE.md）を使う。
         """
@@ -407,7 +485,7 @@ class DeepSeek:
                 {"role": "system", "content": load(PROMPTS_DIR / ("JUDGE_PROACTIVE.md" if proactive else "JUDGE.md"), name=self.name)},
                 {"role": "user", "content": build_conversation(conversation, self.store, self.name)},
             ],
-            max_tokens=60,
+            max_tokens=150,
             response_format={"type": "json_object"},
             extra_body={"thinking": {"type": "disabled"}},
         )
@@ -416,8 +494,8 @@ class DeepSeek:
             data = json.loads(res.choices[0].message.content or "{}")
         except json.JSONDecodeError:
             log.warning("判定の出力を読めませんでした: %r", res.choices[0].message.content)
-            return False, False, False
-        return bool(data.get("reply")), bool(data.get("end")), bool(data.get("think"))
+            return False, False, Plan(False)
+        return bool(data.get("reply")), bool(data.get("end")), Plan.parse(data, why="判定")
 
     async def summarize(self, conversation: list[LoggedMessage]) -> str | None:
         """会話を要約する。残す価値がなければ None を返す。"""

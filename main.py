@@ -31,7 +31,7 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 from openai import APIStatusError, OpenAIError
 
-from llm import DeepSeek, LLMConfig, history_window
+from llm import DeepSeek, LLMConfig, Plan, history_window
 from prompts import load_profile
 from store import LoggedMessage, Rule, Store
 from market import ALERT_TAGS, normalize_code
@@ -522,17 +522,17 @@ class OniyaBot(discord.Client):
         return done
 
     async def generate(
-        self, state: ChannelState, conversation: list[LoggedMessage], ctx: ToolContext, think: bool | None = None,
+        self, state: ChannelState, conversation: list[LoggedMessage], ctx: ToolContext, plan: Plan | None = None,
     ) -> str:
         try:
-            text = await self.deepseek.answer(conversation, ctx, think=think)
+            text = await self.deepseek.answer(conversation, ctx, plan=plan)
         except OpenAIError as e:
             log.exception("DeepSeek API の呼び出しに失敗しました")
             return describe_api_error(e)
         state.extend(conversation[-1].created_at if conversation else int(time.time()))
         return text
 
-    async def respond(self, message: discord.Message, state: ChannelState, think: bool | None = None) -> None:
+    async def respond(self, message: discord.Message, state: ChannelState, plan: Plan | None = None) -> None:
         conversation = self.conversation(state, message.channel.id, message.id)
         ctx = ToolContext(
             guild_id=state.guild_id, channel_id=message.channel.id,
@@ -540,7 +540,7 @@ class OniyaBot(discord.Client):
             participants={m.author_name: m.author_id for m in conversation if not m.is_bot},
         )
         async with message.channel.typing():
-            text = await self.generate(state, conversation, ctx, think)
+            text = await self.generate(state, conversation, ctx, plan)
         chunks = split_message(text)
         # 返事をする発言がチャンネルの最新なら、どれへの返事か明らかなので返信を付けずに送る。
         # 考えている間に別の発言が来ていたら、どれへの返事か分かるように返信で送る。
@@ -848,15 +848,15 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
                 await bot.respond(message, state)
                 return
             try:
-                reply, end, think = await bot.deepseek.should_reply(
+                reply, end, plan = await bot.deepseek.should_reply(
                     bot.conversation(state, message.channel.id, message.id), proactive=proactive
                 )
             except OpenAIError:
                 log.exception("返事の要否の判定に失敗しました")
                 return
-            log.info("判定 channel=%s reply=%s end=%s think=%s", message.channel.id, reply, end, think)
+            log.info("判定 channel=%s reply=%s end=%s think=%s 市況=%s", message.channel.id, reply, end, plan.think, plan.market)
             if reply:
-                await bot.respond(message, state, think=think)
+                await bot.respond(message, state, plan=plan)
             elif end:
                 await bot.end_conversation(state, message.channel.id)
 
