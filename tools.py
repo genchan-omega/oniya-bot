@@ -20,6 +20,7 @@ import skills
 from market import ALERT_TAGS, MarketData, normalize_code
 from market_calendar import month_end, month_end_schedule, rights_schedule
 from quotes import Quotes
+import when as when_check
 from store import LoggedMessage, Rule, Store
 
 if TYPE_CHECKING:
@@ -50,6 +51,12 @@ TASK_TOOL_NAMES = {
     "list_disclosures", "read_disclosure", "list_watchlist", "list_benefits", "list_crosses", "query_db",
 }
 TASK_REGISTER_TOOLS = {"create_reminder", "add_followup"}
+# 書き込む関数。成功したら ToolContext.recorded を立てる（「保存した・記録した」と書いても事実なので、約束の見落としとは扱わない）
+RECORD_TOOLS = {
+    "set_reply_style", "save_skill", "delete_skill", "remember", "forget", "update_person_note", "cancel_reminder",
+    "delete_event", "add_benefit", "update_benefit", "add_cross", "update_cross", "watch_stock", "unwatch_stock",
+    "add_followup", "cancel_followup", "set_followups_for_me",
+}
 TASK_TOOL_NAMES |= {"list_channels", "read_channel", "analyze_channel", "read_skill"}
 READ_CHANNEL_MAX = 300  # read_channel で一度に読む最大の発言数
 ANALYZE_DEFAULT_MESSAGES = 3000  # analyze_channel で読む発言数の既定（新しい方から）
@@ -86,6 +93,12 @@ class ToolContext:
     participants: dict[str, int] = field(default_factory=dict)
     in_task: bool = False  # タスクの実行中か（使える関数と登録できる数を制限する）
     registered: int = 0  # この実行で登録したリマインダー・声かけの数
+    # この返事で登録できた予定（リマインダー・定期投稿・タスク・予定）。返事の最後に書き添え、
+    # 「あとでやる」と言いながら登録していない返事を見つけるのにも使う
+    scheduled: list[str] = field(default_factory=list)
+    # 何かを保存・記録・取り消しした（RECORD_TOOLS が成功した）。「これからは〜にする」「記録した」はこれで守られるので、
+    # 予定の登録がなくても約束の見落としとは扱わない
+    recorded: bool = False
 
 
 def _fn(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -100,6 +113,12 @@ def _fn(name: str, description: str, properties: dict[str, Any], required: list[
 
 
 DATETIME_DESC = "日時。'YYYY-MM-DDTHH:MM' の形式（bot の設定のタイムゾーンとして扱う）"
+DATE_BASIS = {
+    "type": "string",
+    "description": "日時の根拠になった言葉。相手が言った言葉をそのまま写す（「月曜の夜 23:45」「明日の朝8時」「23:30の15分後」「12/7(月) 9:00」）。"
+    "自分で決めた日時なら、その理由を曜日つきで書く（「月曜(12/7)の米株の寄り23:30の15分後」）。bot がこの言葉から暦で日付を計算し、"
+    "日時と食い違えばエラーにする",
+}
 
 TOOL_DEFS: list[dict[str, Any]] = [
     _fn(
@@ -122,6 +141,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "指定した日時に1回だけ、このチャンネルでリマインドを送る。",
         {
             "when": {"type": "string", "description": DATETIME_DESC},
+            "date_basis": DATE_BASIS,
             "text": {"type": "string", "description": "リマインドの内容"},
             "mention_user": {"type": "boolean", "description": "依頼した人にメンションするか（既定 true）"},
             "follow_up": {
@@ -130,7 +150,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
                 "やるべきこと（提出、支払い、連絡など）なら true、単なるお知らせなら false（既定 true）",
             },
         },
-        ["when", "text"],
+        ["when", "date_basis", "text"],
     ),
     _fn(
         "create_recurring_post",
@@ -145,6 +165,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
             },
             "day_of_month": {"type": "integer", "description": "freq が monthly のときの日（1〜31）"},
             "mention_user": {"type": "boolean", "description": "依頼した人にメンションするか（既定 false）"},
+            "allow_duplicate": {"type": "boolean", "description": "同じ時刻に繰り返す予定がすでにあっても、別の内容として両方残すとき true（置き換えるなら先に取り消す）"},
         },
         ["text", "freq", "time"],
     ),
@@ -153,7 +174,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "指定した時刻に、あなた自身が関数（Web 検索、ページの読み取り、リマインダー・声かけの登録）を使って動く予定を登録する。"
         "「明日の朝に〇〇を調べて教えて」「毎月1日に〇〇の日程を調べて、その日にリマインドして」のように、"
         "その時刻に調べる・判断する必要がある依頼に使う。決まった文章を投稿するだけなら create_reminder か "
-        "create_recurring_post を使う。1回だけなら when を、繰り返すなら freq と time を指定する。",
+        "create_recurring_post を使う。1回だけなら when と date_basis を、繰り返すなら freq と time を指定する。",
         {
             "instruction": {
                 "type": "string",
@@ -162,6 +183,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
                 "メンションは bot が付けるので、誰にメンションするかは書かない",
             },
             "when": {"type": "string", "description": "1回だけ実行する日時。" + DATETIME_DESC},
+            "date_basis": DATE_BASIS,
             "freq": {"type": "string", "enum": ["daily", "weekly", "monthly"], "description": "繰り返すときの周期"},
             "time": {"type": "string", "description": "繰り返すときの時刻 'HH:MM'"},
             "weekdays": {
@@ -170,6 +192,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
             },
             "day_of_month": {"type": "integer", "description": "freq が monthly のときの日（1〜31）"},
             "mention_user": {"type": "boolean", "description": "結果を投稿するとき依頼した人にメンションするか（既定 true）"},
+            "allow_duplicate": {"type": "boolean", "description": "同じ時刻に繰り返す予定がすでにあっても、別の内容として両方残すとき true（置き換えるなら先に取り消す）"},
         },
         ["instruction"],
     ),
@@ -248,7 +271,13 @@ TOOL_DEFS: list[dict[str, Any]] = [
         {"name": {"type": "string"}},
         ["name"],
     ),
-    _fn("list_reminders", "このサーバーで有効なリマインダーと定期投稿の一覧を取得する。", {}, []),
+    _fn(
+        "list_reminders",
+        "このサーバーのリマインダー・定期投稿・タスク（schedule_task）の一覧を取得する。「あれ動いた？」「なんで来なかった？」"
+        "「いつ登録した？」と聞かれたら finished_days を付けて、実行済み・取り消し済みのものと、実行した時刻・結果（last_run・last_result）を確かめる。",
+        {"finished_days": {"type": "integer", "description": "この日数以内に実行済み・取り消し・登録したものも含める（省略すると有効なものだけ）"}},
+        [],
+    ),
     _fn(
         "cancel_reminder",
         "リマインダーまたは定期投稿を取り消す。id は list_reminders で確認する。",
@@ -261,6 +290,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
         {
             "title": {"type": "string"},
             "start": {"type": "string", "description": "開始日時。" + DATETIME_DESC},
+            "date_basis": DATE_BASIS,
             "end": {"type": "string", "description": "終了日時（任意）。" + DATETIME_DESC},
             "location": {"type": "string"},
             "notes": {"type": "string"},
@@ -273,7 +303,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
                 "description": "予定が終わった後に、登録した人にどうだったかを聞くか（既定 true）",
             },
         },
-        ["title", "start"],
+        ["title", "start", "date_basis"],
     ),
     _fn(
         "list_events",
@@ -600,6 +630,8 @@ class ToolRunner:
                         raise ValueError(f"1回の実行で登録できるのは {TASK_MAX_REGISTRATIONS} 件までです")
                     ctx.registered += 1
             result = await handler(args, ctx)
+            if name in RECORD_TOOLS:
+                ctx.recorded = True
         except Exception as e:  # モデルに失敗を伝えて、言い直しや説明をさせる
             log.warning("ツール %s の実行に失敗しました: %s", name, e)
             result = {"error": str(e)}
@@ -650,15 +682,52 @@ class ToolRunner:
         ]
 
     # ---- リマインダー・定期投稿 ----
+    def _checked_time(self, a: dict[str, Any], key: str) -> int:
+        """a[key] の日時を、date_basis（日時の根拠になった言葉）から暦で計算した日付と突き合わせて返す。"""
+        due = self.store.parse_local(a[key])
+        now = self.store.now()
+        if due <= now.timestamp():
+            raise ValueError(f"過去の日時は指定できません（今は {when_check.describe(now, now)}）")
+        problem = when_check.check(str(a.get("date_basis") or ""), datetime.fromtimestamp(due, self.store.tz), now)
+        if problem:
+            log.warning("日時の確認で差し戻しました: %s %s → %s", a.get("date_basis"), a[key], problem)
+            raise ValueError(f"{problem}（今は {when_check.describe(now, now)}）")
+        return due
+
+    def _same_time_repeats(self, ctx: ToolContext, rule: Rule) -> list[dict[str, Any]]:
+        """このチャンネルで、同じ時刻に繰り返す有効な予定（二重に登録すると同じ投稿が2回届く）。"""
+        rows = self.store.db.execute(
+            "SELECT * FROM reminders WHERE guild_id = ? AND channel_id = ? AND active = 1 AND rule IS NOT NULL",
+            (ctx.guild_id, ctx.channel_id),
+        ).fetchall()
+        same = []
+        for r in rows:
+            other = Rule.from_json(r["rule"])
+            if (other.hour, other.minute) == (rule.hour, rule.minute):
+                same.append({"id": r["id"], "repeat": other.describe(), "text": r["text"][:80]})
+        return same
+
+    def _check_duplicate(self, a: dict[str, Any], ctx: ToolContext, rule: Rule) -> None:
+        same = self._same_time_repeats(ctx, rule)
+        if same and not a.get("allow_duplicate"):
+            raise ValueError(
+                f"このチャンネルには同じ時刻（{rule.hour:02d}:{rule.minute:02d}）に繰り返す予定がすでにあります: "
+                + json.dumps(same, ensure_ascii=False)
+                + "。置き換えるなら cancel_reminder で取り消してから登録し直す。別の内容で両方残すなら allow_duplicate: true を付ける"
+            )
+
+    def _when_text(self, due: int) -> str:
+        now = self.store.now()
+        return when_check.describe(datetime.fromtimestamp(due, self.store.tz), now)
+
     async def _t_create_reminder(self, a: dict[str, Any], ctx: ToolContext) -> Any:
-        due = self.store.parse_local(a["when"])
-        if due <= self.store.now().timestamp():
-            raise ValueError("過去の日時は指定できません")
+        due = self._checked_time(a, "when")
         rid = self.store.add_reminder(
             guild_id=ctx.guild_id, channel_id=ctx.channel_id, user_id=ctx.user_id, text=a["text"],
             due_at=due, mention_user=bool(a.get("mention_user", True)), depth=int(ctx.in_task),
         )
-        out: dict[str, Any] = {"ok": True, "id": rid, "when": self.store.fmt(due)}
+        out: dict[str, Any] = {"ok": True, "id": rid, "when": self._when_text(due)}
+        ctx.scheduled.append(f"リマインダー {self.store.fmt(due)}（#{rid}）")
         if a.get("follow_up", True):
             self.store.add_followup(
                 guild_id=ctx.guild_id, channel_id=ctx.channel_id, user_id=ctx.user_id, user_name=ctx.user_name,
@@ -675,11 +744,13 @@ class ToolRunner:
             day_of_month=a.get("day_of_month") if a["freq"] == "monthly" else None,
         )
         rule.validate()
+        self._check_duplicate(a, ctx, rule)
         first = rule.next_after(self.store.now())
         rid = self.store.add_reminder(
             guild_id=ctx.guild_id, channel_id=ctx.channel_id, user_id=ctx.user_id, text=a["text"],
             due_at=int(first.timestamp()), rule=rule, mention_user=bool(a.get("mention_user", False)),
         )
+        ctx.scheduled.append(f"定期投稿 {rule.describe()}、初回 {self.store.fmt(int(first.timestamp()))}（#{rid}）")
         return {"ok": True, "id": rid, "repeat": rule.describe(), "first": self.store.fmt(int(first.timestamp()))}
 
     async def _t_schedule_task(self, a: dict[str, Any], ctx: ToolContext) -> Any:
@@ -697,25 +768,28 @@ class ToolRunner:
                 day_of_month=a.get("day_of_month") if a["freq"] == "monthly" else None,
             )
             rule.validate()
+            self._check_duplicate(a, ctx, rule)
             due = int(rule.next_after(self.store.now()).timestamp())
         elif a.get("when"):
             rule = None
-            due = self.store.parse_local(a["when"])
-            if due <= self.store.now().timestamp():
-                raise ValueError("過去の日時は指定できません")
+            due = self._checked_time(a, "when")
         else:
             raise ValueError("when（1回だけ）か freq と time（繰り返し）を指定してください")
         rid = self.store.add_reminder(
             guild_id=ctx.guild_id, channel_id=ctx.channel_id, user_id=ctx.user_id, text=instruction,
             due_at=due, rule=rule, mention_user=mention, mode="task",
         )
+        ctx.scheduled.append(
+            f"タスク {self.store.fmt(due)} に実行" + (f"、{rule.describe()}" if rule else "") + f"（#{rid}）"
+        )
         return {
-            "ok": True, "id": rid, "first": self.store.fmt(due),
+            "ok": True, "id": rid, "first": self._when_text(due),
             "repeat": rule.describe() if rule else "なし（1回だけ）",
         }
 
     async def _t_list_reminders(self, a: dict[str, Any], ctx: ToolContext) -> Any:
-        return self.store.list_reminders(ctx.guild_id)
+        days = max(0, min(int(a.get("finished_days") or 0), 60))
+        return self.store.list_reminders(ctx.guild_id, days)
 
     async def _t_cancel_reminder(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         ok = self.store.cancel_reminder(ctx.guild_id, int(a["id"]))
@@ -725,7 +799,7 @@ class ToolRunner:
 
     # ---- 予定 ----
     async def _t_add_event(self, a: dict[str, Any], ctx: ToolContext) -> Any:
-        start = self.store.parse_local(a["start"])
+        start = self._checked_time(a, "start")
         end = self.store.parse_local(a["end"]) if a.get("end") else None
         if end is not None and end < start:
             raise ValueError("終了日時が開始日時より前です")
@@ -742,7 +816,8 @@ class ToolRunner:
                 context=f"{self.store.fmt(start)} からの予定" + (f"（場所: {a['location']}）" if a.get("location") else ""),
                 source=f"event:{eid}", created_by=ctx.user_id,
             )
-        return {"ok": True, "id": eid, "start": self.store.fmt(start)}
+        ctx.scheduled.append(f"予定「{a['title']}」{self.store.fmt(start)}（#{eid}）")
+        return {"ok": True, "id": eid, "start": self._when_text(start)}
 
     async def _t_list_events(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         start = self.store.parse_local(a["from"])

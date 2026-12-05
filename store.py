@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS reminders (
     -- mode, depth は後から追加した列（Store._migrate を参照）
     --   mode: 'post' = 登録した文章をそのまま投稿する / 'task' = その時刻に DeepSeek が関数を使って動く
     --   depth: 0 = 会話で登録した / 1 = タスクの実行中に登録した（そこからはさらに登録できない）
+    --   last_run_at, last_result: 最後に実行した時刻と結果（「投稿した」「投稿なし」「失敗: …」）
+    --   cancelled_at: 取り消した時刻（実行済みで無効になったものと区別する）
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (active, due_at);
 
@@ -360,6 +362,9 @@ class Store:
             self.db.execute("ALTER TABLE reminders ADD COLUMN mode TEXT NOT NULL DEFAULT 'post'")
         if "depth" not in cols:
             self.db.execute("ALTER TABLE reminders ADD COLUMN depth INTEGER NOT NULL DEFAULT 0")
+        for col, kind in (("last_run_at", "INTEGER"), ("last_result", "TEXT"), ("cancelled_at", "INTEGER")):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE reminders ADD COLUMN {col} {kind}")
 
     # ---- 時刻の変換 ----
     def parse_local(self, text: str) -> int:
@@ -392,27 +397,56 @@ class Store:
         self.db.commit()
         return int(cur.lastrowid or 0)
 
-    def list_reminders(self, guild_id: int) -> list[dict[str, Any]]:
-        rows = self.db.execute(
-            "SELECT * FROM reminders WHERE guild_id = ? AND active = 1 ORDER BY due_at", (guild_id,)
-        ).fetchall()
+    def list_reminders(self, guild_id: int, finished_days: int = 0) -> list[dict[str, Any]]:
+        """有効なリマインダー・定期投稿・タスク。finished_days > 0 なら、その日数以内に実行済み・取り消し・登録したものも含める。"""
+        if finished_days > 0:
+            since = int(time.time()) - finished_days * 86400
+            rows = self.db.execute(
+                "SELECT * FROM reminders WHERE guild_id = ? AND (active = 1 OR last_run_at >= ? OR cancelled_at >= ?"
+                " OR created_at >= ?) ORDER BY COALESCE(last_run_at, due_at)",
+                (guild_id, since, since, since),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM reminders WHERE guild_id = ? AND active = 1 ORDER BY due_at", (guild_id,)
+            ).fetchall()
         return [self._reminder_view(r) for r in rows]
+
+    def record_run(self, reminder_id: int, result: str, at: int | None = None) -> None:
+        """リマインダー・タスクを実行した記録を残す（「あれ動いた？」に答えるため）。"""
+        self.db.execute(
+            "UPDATE reminders SET last_run_at = ?, last_result = ? WHERE id = ?",
+            (at or int(time.time()), result[:200], reminder_id),
+        )
+        self.db.commit()
 
     def _reminder_view(self, r: sqlite3.Row) -> dict[str, Any]:
         rule = Rule.from_json(r["rule"]) if r["rule"] else None
-        return {
+        keys = r.keys()
+        cancelled = "cancelled_at" in keys and r["cancelled_at"]
+        state = "有効" if r["active"] else ("取り消し済み" if cancelled else "実行済み")
+        view = {
             "id": r["id"],
             "kind": "タスク（その時刻に考えて動く）" if r["mode"] == "task" else "投稿",
+            "state": state,
             "text": r["text"],
-            "next": self.fmt(r["due_at"]),
+            "registered": self.fmt(r["created_at"]),
+            "next": self.fmt(r["due_at"]) if r["active"] else None,
             "repeat": rule.describe() if rule else "なし（1回だけ）",
             "channel_id": r["channel_id"],
             "mention_user_id": r["user_id"] if r["mention_user"] else None,
         }
+        if "last_run_at" in keys and r["last_run_at"]:
+            view["last_run"] = self.fmt(r["last_run_at"])
+            view["last_result"] = r["last_result"]
+        if cancelled:
+            view["cancelled"] = self.fmt(r["cancelled_at"])
+        return view
 
     def cancel_reminder(self, guild_id: int, reminder_id: int) -> bool:
         cur = self.db.execute(
-            "UPDATE reminders SET active = 0 WHERE id = ? AND guild_id = ? AND active = 1", (reminder_id, guild_id)
+            "UPDATE reminders SET active = 0, cancelled_at = ? WHERE id = ? AND guild_id = ? AND active = 1",
+            (int(time.time()), reminder_id, guild_id),
         )
         self.db.commit()
         return cur.rowcount > 0

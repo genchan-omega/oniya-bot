@@ -610,8 +610,10 @@ class OniyaBot(discord.Client):
             label = "定期投稿" if row["rule"] else "リマインダー"
             try:
                 await self.send_to(row["channel_id"], f"{prefix}⏰ {label}: {row['text']}\n{late}".strip())
-            except discord.DiscordException:
+                self.store.record_run(row["id"], "投稿した")
+            except discord.DiscordException as e:
                 log.exception("リマインダー %s を送れませんでした", row["id"])
+                self.store.record_run(row["id"], f"失敗: 送信できなかった（{e}）")
             self.store.finish_reminder(row)
         # 予定の事前通知
         for ev in self.store.events_to_notify(now_ts):
@@ -646,6 +648,7 @@ class OniyaBot(discord.Client):
         repeat = Rule.from_json(row["rule"]).describe() if row["rule"] else "なし（1回だけ）"
         prefix = f"<@{uid}> " if row["mention_user"] else ""
         log.info("タスク %s を実行します: %s", row["id"], row["text"][:100])
+        result = "投稿した"
         try:
             text = await self.deepseek.run_task(
                 ctx, instruction=row["text"], owner=owner, registered_at=row["created_at"], repeat=repeat,
@@ -653,14 +656,22 @@ class OniyaBot(discord.Client):
         except OpenAIError as e:
             log.exception("タスク %s の実行に失敗しました", row["id"])
             text = f"頼まれていた予定（{row['text'][:50]}）を実行できませんでした。{describe_api_error(e)}"
+            result = f"失敗: DeepSeek のエラー（{e.__class__.__name__}）"
+        except Exception as e:  # 想定外のエラーはログと実行の記録に残す（チャンネルには投稿しない）
+            log.exception("タスク %s の実行中に想定外のエラーが起きました", row["id"])
+            self.store.record_run(row["id"], f"失敗: {e.__class__.__name__}: {e}", now_ts)
+            return
         if text is None:
             log.info("タスク %s は投稿することがありませんでした", row["id"])
+            self.store.record_run(row["id"], "投稿なし（指示どおり、知らせることがなかった）", now_ts)
             return
         late = "\n（bot が止まっていたため遅れて実行しています）" if now_ts - row["due_at"] > LATE_NOTICE_SEC else ""
         try:
             await self.send_to(row["channel_id"], prefix + text + late)
-        except discord.DiscordException:
+        except discord.DiscordException as e:
             log.exception("タスク %s の結果を送れませんでした", row["id"])
+            result = f"失敗: 結果を送信できなかった（{e}）"
+        self.store.record_run(row["id"], result, now_ts)
 
     def _quiet_until(self, now: datetime) -> datetime | None:
         """今が声をかけない時間帯なら、その終わりの日時を返す。"""

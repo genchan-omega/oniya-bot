@@ -18,6 +18,7 @@ import skills
 from prompts import PROMPTS_DIR, Profile, load
 from store import LoggedMessage, Store
 from tools import TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner
+import when as when_check
 
 log = logging.getLogger("oniya-bot.llm")
 
@@ -111,6 +112,84 @@ def needs_thinking(text: str) -> tuple[bool, str]:
     if STOCK_CODE.search(body):
         return True, "銘柄コードらしい数字"
     return False, "短い雑談"
+
+
+# 「あとで〜する」「登録した」と書いているのに、予定を登録する関数を呼んでいない返事を見つける手がかり。
+# 1つの文の中に「いつ」と「やる・登録した」の両方があるものを、約束とみなす
+PROMISE_WHEN = re.compile(
+    r"\d{1,2}[:：]\d{2}|\d{1,2}時|明日|明朝|明後日|今夜|今晩|あとで|後で|後ほど|起きたら|出たら|なったら|"
+    r"来週|毎日|毎朝|毎晩|毎週|毎月|平日|次から|次回|今後|これから|以降|以後|時間後|分後|[月火水木金土日]曜|[（(][月火水木金土日][）)]|"
+    r"\d{1,2}/\d{1,2}|その時刻|その時|その日|朝|昼|夕方|夜"
+)
+# 文の終わりが「〜するわ」「〜で返すぞ」のような、これからのやり方を引き受ける言い方
+PROMISE_END = re.compile(
+    r"(する|やる|返す|送る|出す|まとめる|入れる|変える|直す|しとく|やっとく|しておく|そうする)(わ|ね|ぞ|よ|な|から)?\s*$"
+)
+# 「入れといた」「保存した」のように、もう登録・保存したと言っている文（関数を呼んでいなければ事実ではない）
+CLAIM_DONE = re.compile(r"入れといた|入れておいた|入れた|入れとく|入れておく|保存し(た|と)|登録し(た|と)|仕込|セットし(た|と)|スキルにし")
+PROMISE_DO = re.compile(
+    r"仕込|登録し|入れと|入れてお|入れた|セットし|予約し|送る|送っと|送ります|教える|教えと|知らせる|"
+    r"報告す|報告しと|まとめと|まとめて置|まとめておく|置いと|置いておく|投稿す|投稿しと|取りに行|見に行|"
+    r"リマインドす|リマインドしと|声かけ|まとめる|変える|変えと|直す|直しと|形にする|形で送"
+)
+PROMISE_NOTE = (
+    "確認: 相手があとで・その時刻に何かをするよう頼んでいるか、今の下書きがあとで何かをする（報告する・送る・まとめる・リマインドする）・"
+    "これからやり方を変えると約束している・登録したと書いているように見えますが、この返事の中で予定の登録"
+    "（schedule_task / create_reminder / create_recurring_post / add_event）も、やり方の保存（set_reply_style / save_skill / remember）も"
+    "していません。このままでは、頼まれた時刻に何も起きません。\n"
+    "- 頼まれている・約束したなら、今その関数を呼んで登録し、登録した日時を書いた返事に書き直す。\n"
+    "- すでにある予定のやり方・中身を変える話なら、list_reminders で確かめ、cancel_reminder で取り消してから登録し直す。\n"
+    "- 予定ではなく、これからの返事の書き方・作業のやり方を変えると引き受けたなら、set_reply_style・save_skill・remember で保存する"
+    "（保存しないと次の会話では忘れる）。\n"
+    "- 登録しない・できないなら、あとでやるとは書かずに書き直す。\n"
+    "- 依頼でも約束でもない（ただの質問への答え、list_reminders で確かめた既存の予定の説明、など）なら、下書きをそのまま出力する。"
+)
+
+
+# あとで・その時刻に何かをしてほしい依頼（「〇時に教えて」「出たら知らせて」「毎朝送って」「明日リマインドして」）。
+# 返事で予定を登録していなければ、登録し忘れとして確かめ直させる
+SCHEDULE_ASK = re.compile(r"リマインド|教えて|知らせて|報告して|送って|投稿して|まとめて|まとめと|連絡して|調べて|声かけて|通知して")
+SCHEDULE_CUE = re.compile(
+    r"(出|なっ|来|決まっ|発表され|終わっ|寄っ|始まっ|引け|閉まっ|開い)たら|\d{1,2}[:：]\d{2}に|\d{1,2}時(半)?に|\d{1,2}時(半)?ごろ|"
+    r"明日|明朝|今夜|今晩|毎日|毎朝|毎晩|毎週|毎月|平日|[月火水木金土日]曜|来週|あとで|後で|定期的|これから毎|次から"
+)
+
+
+def asks_schedule(text: str) -> bool:
+    """あとで・その時刻に何かをする依頼か。"""
+    body = text.split("[画像の内容]")[0]
+    return bool(SCHEDULE_ASK.search(body) and SCHEDULE_CUE.search(body))
+
+
+def tool_results_note(turns: list[Any]) -> list[dict[str, Any]]:
+    """関数の呼び出しと結果のやり取りを、1つのシステムの指示（文章）にまとめる。なければ空。"""
+    lines: list[str] = []
+    for m in turns:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "assistant":
+            for call in m.get("tool_calls") or []:
+                fn = call.get("function") or {}
+                lines.append(f"## {fn.get('name')}({fn.get('arguments')})")
+        elif m.get("role") == "tool":
+            lines.append(str(m.get("content"))[:4000])
+    return [{"role": "system", "content": "# この返事のためにすでに実行した関数と結果\n" + "\n".join(lines)}] if lines else []
+
+
+CONDITIONAL_OFFER = re.compile(r"くれれば|くれたら|言ってくれ|教えてくれ|なら[、,]|ば[、,]")
+
+
+def promises_later(text: str) -> bool:
+    """「23:45に報告する」「仕込んどく」のように、あとでやると約束している（または登録したと言っている）文があるか。
+    「建てたら教えてくれれば、リマインドも入れとくわ」のような、相手が何かしたらやるという申し出は約束に数えない。"""
+    for sentence in re.split(r"[。！？!?\n]", text):
+        if CONDITIONAL_OFFER.search(sentence):
+            continue
+        if PROMISE_WHEN.search(sentence) and (PROMISE_DO.search(sentence) or PROMISE_END.search(sentence)):
+            return True
+        if CLAIM_DONE.search(sentence):
+            return True
+    return False
 
 
 CUT_NOTE = "\n\n（長くなったので、ここで切りました。続きが必要なら「続き」と言ってください）"
@@ -406,7 +485,26 @@ class DeepSeek:
         if brief:  # 毎回変わる内容なので、キャッシュが効くよう最後に置く
             content += "\n\n" + brief
         messages.append({"role": "user", "content": content})
-        return await self._complete(messages, ctx, self._tool_defs(), think=plan.think)
+        base_len = len(messages)
+        tools = self._tool_defs()
+        text = await self._complete(messages, ctx, tools, think=plan.think)
+        asked = bool(conversation) and asks_schedule(conversation[-1].content)
+        if not ctx.in_task and not ctx.scheduled and not ctx.recorded and (asked or promises_later(text)):
+            # 頼まれた予定を登録していない・口で約束しただけ（その時刻に何も起きない）の返事は、登録させるか書き直させる
+            log.warning("予定の依頼・約束なのに登録していないため、確かめ直させます（依頼=%s）: %s", asked, text[:100])
+            # 確かめ直しは、関数を確実に呼ばせるため thinking を使う。thinking なしで関数を呼んだ履歴をそのまま渡すと
+            # thinking モードでは使えない（前の考えの内容を返す決まりがある）ので、関数の結果は文章にまとめて渡す
+            retry = [*messages[:base_len], *tool_results_note(messages[base_len:]),
+                     {"role": "system", "content": f"{PROMISE_NOTE}\n\n# 下書き\n{text}"}]
+            text = await self._complete(retry, ctx, tools, think=True)
+            if not ctx.scheduled and not ctx.recorded and promises_later(text):
+                log.warning("確かめ直させても予定を登録しませんでした: %s", text[:100])
+        for note in ctx.scheduled:  # 登録できた予定はログで確かめる（チャンネルには書かない）
+            log.info("予定を登録しました: %s", note)
+        text, fixed = when_check.fix_weekdays(text, self.store.now().date())
+        if fixed:
+            log.warning("返事の中の曜日を直しました: %s", "、".join(fixed))
+        return text
 
     async def _complete(
         self, messages: list[dict[str, Any]], ctx: ToolContext, tools: list[dict[str, Any]], *, kind: str = "reply",
@@ -676,4 +774,7 @@ class DeepSeek:
         text = (await self._complete(messages, ctx, self._tool_defs(TASK_TOOL_NAMES), kind="task")).strip()
         # メンションは bot が付けるので、モデルが書いた「<@名前>」のような偽のメンションは取り除く
         text = re.sub(r"<@!?[^\d>][^>]*>\s*", "", text).strip()
+        text, fixed = when_check.fix_weekdays(text, self.store.now().date())
+        if fixed:
+            log.warning("タスクの結果の中の曜日を直しました: %s", "、".join(fixed))
         return None if text in {"", "なし", "(空の応答)"} else text

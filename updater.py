@@ -26,7 +26,7 @@ log = logging.getLogger("oniya-bot.updater")
 
 REPO_DIR = Path(__file__).resolve().parent
 # 新しいコードが読み込めるかを確かめるときに import するモジュール
-CHECK_IMPORTS = "import main, llm, store, tools, market, market_calendar, investjp_parse, prompts, vision, updater, quotes, skills, web"
+CHECK_IMPORTS = "import main, llm, store, tools, market, market_calendar, investjp_parse, prompts, vision, updater, quotes, skills, web, when"
 STEP_TIMEOUT = 600  # 1つの手順を待つ秒数（ラズパイの uv sync は時間がかかることがある）
 OUTPUT_MAX_CHARS = 1500
 RESTART_NOTE_MAX_AGE = 840  # 再起動のメモをこの秒数より古ければ捨てる（/update の interaction のトークンは15分で切れるため）
