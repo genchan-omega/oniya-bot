@@ -57,7 +57,7 @@ RECORD_TOOLS = {
     "delete_event", "add_benefit", "update_benefit", "add_cross", "update_cross", "watch_stock", "unwatch_stock",
     "add_followup", "cancel_followup", "set_followups_for_me",
 }
-TASK_TOOL_NAMES |= {"list_channels", "read_channel", "analyze_channel", "read_skill"}
+TASK_TOOL_NAMES |= {"list_channels", "read_channel", "find_message_link", "analyze_channel", "read_skill"}
 READ_CHANNEL_MAX = 300  # read_channel で一度に読む最大の発言数
 ANALYZE_DEFAULT_MESSAGES = 3000  # analyze_channel で読む発言数の既定（新しい方から）
 ANALYZE_MAX_MESSAGES = 10000
@@ -226,6 +226,18 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "read_images": {"type": "boolean", "description": "添付画像（スクショなど）も読むか（既定 true）。まだ読んでいない画像は1回あたり一定数まで読み、読んだ画像は保存される"},
         },
         [],
+    ),
+    _fn(
+        "find_message_link",
+        "発言のメッセージリンク（その発言へ飛べる URL）を探す。メッセージリンクを頼まれたときだけ使う。"
+        "キーワードを全て含む発言を新しい順に、日時・発言者・本文の頭・リンクつきで返す（画像の書き起こしも探す）。",
+        {
+            "keywords": {"type": "array", "items": {"type": "string"}, "description": "発言に含まれる語（1〜5個）"},
+            "channel": {"type": "string", "description": "チャンネル名、#名前、またはチャンネルの ID。省略するとサーバー全体の記録から探す"},
+            "author": {"type": "string", "description": "発言者の表示名（の一部）で絞るとき"},
+            "days": {"type": "integer", "description": "何日前までさかのぼるか（既定 90）"},
+        },
+        ["keywords"],
     ),
     _fn(
         "analyze_channel",
@@ -1026,6 +1038,31 @@ class ToolRunner:
             msgs = [m for m in msgs if keyword.lower() in m.content.lower()][-limit:]
         return {"channel": channel["name"], "件数": len(msgs), "発言": [self._line(m, 700) for m in msgs],
                 **self._image_note(images)}
+
+    async def _t_find_message_link(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        words = [str(k).lower() for k in a.get("keywords") or [] if str(k).strip()][:5]
+        if not words:
+            raise ValueError("keywords を1つ以上指定する")
+        days = max(1, int(a.get("days") or 90))
+        if a.get("channel"):
+            channel = await self._resolve_channel(a.get("channel"), ctx)
+            msgs, _ = await self._history(channel, days, READ_CHANNEL_MAX, 0, ctx)
+            msgs = [m for m in reversed(msgs) if all(w in m.content.lower() for w in words)]
+        else:
+            since = int(self.store.now().timestamp()) - days * 86400
+            msgs = self.store.search_messages(ctx.guild_id, words, since=since, limit=60)
+            if self.channels is not None:
+                readable = {c["id"] for c in await self.channels.readable_channels(ctx.guild_id, ctx.user_id)}
+                msgs = [m for m in msgs if m.channel_id in readable or m.channel_id == ctx.channel_id]
+        author = str(a.get("author") or "").strip().lower()
+        if author:
+            msgs = [m for m in msgs if author in m.author_name.lower()]
+        return [
+            {"when": self.store.fmt(m.created_at), "author": m.author_name,
+             "content": " / ".join(x for x in m.content.splitlines() if x.strip())[:200],
+             "link": f"https://discord.com/channels/{ctx.guild_id}/{m.channel_id}/{m.id}"}
+            for m in msgs[:10]
+        ]
 
     async def _t_analyze_channel(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         if self.llm is None:

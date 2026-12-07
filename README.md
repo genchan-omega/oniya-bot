@@ -45,6 +45,7 @@ DeepSeek API を使って返事をする Discord bot。
 | 「声かけの一覧」「その声かけは取り消して」「そういうのいらない」 | `list_followups`, `cancel_followup`, `set_followups_for_me` |
 | 「これから関西弁で短めに返して」 | `set_reply_style` |
 | 「先週話してた〇〇の件どうなった？」 | `search_messages` |
+| 「その画像のメッセージリンク送って」 | `find_message_link` |
 | 「吉野家の優待届いた、期限は来年5月末」「すかいらーくの使った」「俺の優待で期限近いのある？」 | `add_benefit`, `update_benefit`, `list_benefits` |
 | 「吉野家を SBI で200株クロスした」「12月はすかいらーくをクロスする予定」「現渡しした」「今月だれが何クロスしてる？」 | `add_cross`, `update_cross`, `list_crosses` |
 | 「キオクシアの今の株価は？」「今日の日経どう？」 | `get_stock_quote`, `get_market_overview` |
@@ -202,6 +203,7 @@ bot は読めるチャンネルの発言を全て `messages` テーブルに記�
 
 - `list_channels` / `read_channel` / `analyze_channel` で、同じサーバーの他のチャンネルを読む。読めるのは **bot と、頼んだ本人の両方が読めるチャンネルだけ**（本人が見られないチャンネルの中身は渡さない）。`search_messages` の結果も同じように絞る。
 - `read_channel`: Discord から最近の発言を最大300件読む。
+- `find_message_link`: メッセージリンクを頼まれたときに、キーワード（と発言者・チャンネル）で発言を探し、リンクを返す。チャンネルを指定すると Discord から最大300件を読んで探し、省略するとサーバー全体の記録から探す。
 - `analyze_channel`: 大量の発言（既定で新しい方から3000件、最大10000件）を読み、指示に合う内容を抜き出す。発言を約3万字ずつに区切って DeepSeek に別々に読ませ（同時に4つまで、thinking なし）、結果が長ければもう1回まとめさせる。数十秒〜数分かかる。
 - 発言は Discord から読み直す（記録の保存期間より前の発言も読める）。
 - 添付画像（スクショ）も Gemini で書き起こして読み、`image_texts` テーブルに保存する（同じ画像は読み直さない）。1回の呼び出しで新しく読むのは `analyze_channel` で150件、`read_channel` で60件まで。読みきれなかった件数を「未読」として返し、DeepSeek は必要なら呼び直して読み進める。続けて失敗したら（回数制限など）その回は止める。

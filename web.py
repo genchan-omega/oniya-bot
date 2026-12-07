@@ -75,7 +75,7 @@ TOOL_GROUPS = [
     ("リマインダー・予定・声かけ", {"create_reminder", "create_recurring_post", "schedule_task", "list_reminders",
                               "cancel_reminder", "add_event", "list_events", "delete_event", "add_followup",
                               "list_followups", "cancel_followup", "set_followups_for_me"}),
-    ("チャンネル・スキル", {"list_channels", "read_channel", "analyze_channel", "read_skill", "save_skill", "delete_skill"}),
+    ("チャンネル・スキル", {"list_channels", "read_channel", "find_message_link", "analyze_channel", "read_skill", "save_skill", "delete_skill"}),
     ("優待・クロス", {"add_benefit", "list_benefits", "update_benefit", "add_cross", "list_crosses", "update_cross"}),
     ("株のデータ", {"get_stock_quote", "get_market_overview", "get_stock_info", "get_gyakuhibu_history", "estimate_gyakuhibu", "get_rights_calendar",
                 "list_disclosures", "read_disclosure", "watch_stock", "unwatch_stock", "list_watchlist", "query_db"}),
