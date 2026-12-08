@@ -268,7 +268,7 @@ class OniyaBot(discord.Client):
         self.restart_requested = False  # /update で更新したら、終了後に起動し直す
 
     async def is_admin(self, user: discord.abc.User) -> bool:
-        """/update を使える人: ADMIN_USER_IDS に書いた人と、Discord のアプリの持ち主（チームならそのメンバー）。"""
+        """/quiet・/resume 以外のスラッシュコマンドを使える人: ADMIN_USER_IDS に書いた人と、Discord のアプリの持ち主（チームならそのメンバー）。"""
         if user.id in ADMIN_USER_IDS:
             return True
         app = await self.application_info()
@@ -348,6 +348,15 @@ class OniyaBot(discord.Client):
             return True
         ref = message.reference.resolved if message.reference else None
         return isinstance(ref, discord.Message) and ref.author.id == self.user.id
+
+    def aimed_at_others(self, message: discord.Message) -> bool:
+        """bot 以外の人へのメンションか、bot 以外の人の発言への返信か（他の人に向けた発言）。"""
+        assert self.user is not None
+        others = {self.user.id, message.author.id}
+        if any(u.id not in others for u in message.mentions):
+            return True
+        ref = message.reference.resolved if message.reference else None
+        return isinstance(ref, discord.Message) and ref.author.id not in others
 
     def calls_name(self, message: discord.Message) -> bool:
         """メンションはないが、bot の名前（人格の名前や Discord 上の表示名）が書かれているか。"""
@@ -541,6 +550,9 @@ class OniyaBot(discord.Client):
         )
         async with message.channel.typing():
             text = await self.generate(state, conversation, ctx, plan)
+        if self.store.muted_until(state.guild_id):
+            log.info("返事を作っている間に /quiet されたため、送りません channel=%s", message.channel.id)
+            return
         chunks = split_message(text)
         # 返事をする発言がチャンネルの最新なら、どれへの返事か明らかなので返信を付けずに送る。
         # 考えている間に別の発言が来ていたら、どれへの返事か分かるように返信で送る。
@@ -697,6 +709,10 @@ class OniyaBot(discord.Client):
         if quiet_end is not None:
             self.store.postpone_followup(fid, int(quiet_end.timestamp()))
             return
+        muted = self.store.muted_until(gid)
+        if muted:  # /quiet で黙っている間は、声かけも後に回す
+            self.store.postpone_followup(fid, muted + 60)
+            return
         # 1日の上限に達していたら、翌日の朝に回す
         day_start = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
         guild_cap, person_cap = FOLLOWUP_LIMITS.get(level, FOLLOWUP_LIMITS["normal"])
@@ -830,10 +846,14 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
             job.add_done_callback(bot.running_tasks.discard)
         if not bot.can_speak(message.channel):
             return  # 発言できないチャンネルでは、名前を呼ばれても判定しない（判定の料金がむだになるため）
+        if message.guild and store.muted_until(message.guild.id):
+            return  # /quiet で黙っている間は、メンションされても返事をしない
 
         addressed = bot.is_addressed(message)
         if REPLY_MODE == "mention" and not addressed:
             return  # メンション・bot への返信以外には返事をしない（REPLY_MODE=auto で下の判定が動く）
+        if not addressed and bot.aimed_at_others(message):
+            return  # 他の人へのメンション・他の人への返信には、積極的に話すチャンネルでも口を挟まない
         state = bot.state(message.channel.id, message.guild.id if message.guild else 0)
         proactive = store.is_proactive(message.channel.id)
         # メンションも返信もない発言は、次のどれかのときだけ判定する。それ以外は返事をしない
@@ -881,34 +901,96 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
     async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent) -> None:
         store.delete_message(payload.message_id)
 
-    @bot.tree.command(name="reset", description="このチャンネルでの会話を終える")
+    # ---- スラッシュコマンド ----
+    # /quiet と /resume は誰でも使える（うるさいときに止めるため）。それ以外は bot の持ち主（ADMIN_USER_IDS）だけ。
+    # 返事の一言は人格の口調で書かせる（bot.say）。一覧などのデータはそのまま付ける。
+    def command_ctx(interaction: discord.Interaction) -> ToolContext:
+        name = getattr(interaction.user, "display_name", interaction.user.name)
+        return ToolContext(guild_id=interaction.guild_id or 0, channel_id=interaction.channel_id or 0,
+                           user_id=interaction.user.id, user_name=name, participants={name: interaction.user.id})
+
+    async def say(interaction: discord.Interaction, what: str, *, keep: tuple[str, ...] = ()) -> str:
+        return await bot.deepseek.say(command_ctx(interaction), what, keep=keep)
+
+    async def owner_only(interaction: discord.Interaction) -> bool:
+        """持ち主でなければ、本人にだけ見える返事で断って False を返す。"""
+        if await bot.is_admin(interaction.user):
+            return True
+        await interaction.response.defer(ephemeral=True)
+        await interaction.followup.send(
+            await say(interaction, "このコマンドは bot の持ち主しか使えない。黙らせたいときは /quiet なら誰でも使える。",
+                      keep=("/quiet",)),
+            ephemeral=True,
+        )
+        return False
+
+    async def send_chunks(interaction: discord.Interaction, text: str, *, ephemeral: bool = True) -> None:
+        for chunk in split_message(text):
+            await interaction.followup.send(chunk, ephemeral=ephemeral)
+
+    @bot.tree.command(name="quiet", description="bot をしばらく黙らせる（誰でも使える）")
+    @app_commands.describe(minutes="黙る時間（分）。既定は30分")
+    async def quiet_command(interaction: discord.Interaction, minutes: app_commands.Range[int, 1, 1440] = 30) -> None:
+        gid = interaction.guild_id or 0
+        await interaction.response.defer()  # 返事はみんなに見える形で送る
+        until = int(time.time()) + minutes * 60
+        store.set_muted_until(gid, until)
+        for state in bot.channels.values():  # 会話中の扱いも終える（再開したときに、前の流れへ急に返事をしないように）
+            if state.guild_id == gid:
+                state.active_until = 0
+        clock = f"{datetime.fromtimestamp(until, store.tz):%H:%M}"
+        log.info("/quiet by %s: %d分（%s まで）", interaction.user, minutes, clock)
+        who = getattr(interaction.user, "display_name", interaction.user.name)
+        await interaction.followup.send(await say(
+            interaction,
+            f"{who} に言われたので、{clock} まで黙る（このサーバーでの返事をやめる。頼まれていたリマインダー・タスクの投稿は送る）。"
+            "早く戻すなら /resume。",
+            keep=(clock, "/resume"),
+        ))
+
+    @bot.tree.command(name="resume", description="/quiet で黙らせた bot をすぐに戻す（誰でも使える）")
+    async def resume_command(interaction: discord.Interaction) -> None:
+        gid = interaction.guild_id or 0
+        await interaction.response.defer()
+        was = store.muted_until(gid)
+        store.set_muted_until(gid, None)
+        log.info("/resume by %s", interaction.user)
+        await interaction.followup.send(await say(
+            interaction, "黙るのをやめて、また普通に話す。" if was else "今は黙っていない（いつもどおり話している）。",
+        ))
+
+    @bot.tree.command(name="reset", description="このチャンネルでの会話を終える（持ち主のみ）")
     async def reset_command(interaction: discord.Interaction) -> None:
-        await interaction.response.send_message("このチャンネルでの会話を終えました。")
+        if not await owner_only(interaction):
+            return
+        await interaction.response.defer()
         state = bot.channels.get(interaction.channel_id or 0)
         if state:
             async with state.lock:
                 await bot.end_conversation(state, interaction.channel_id or 0)
+        await interaction.followup.send(await say(interaction, "このチャンネルでの会話をいったん終えた。"))
 
-    @bot.tree.command(name="memory", description="このサーバーで bot が覚えていることを表示する")
+    @bot.tree.command(name="memory", description="このサーバーで bot が覚えていることを表示する（持ち主のみ）")
     async def memory_command(interaction: discord.Interaction) -> None:
+        if not await owner_only(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
         gid = interaction.guild_id or 0
         facts = store.list_memories(gid, "fact", 100)
         summaries = store.list_memories(gid, "summary", 10)
         style = store.get_style(gid)
-        lines = ["**覚えていること**"] + ([f"[{m['id']}] {m['content']}" for m in facts] or ["（なし）"])
+        lines = [await say(interaction, "このサーバーで覚えていることを見せる。"), ""]
+        lines += ["**覚えていること**"] + ([f"[{m['id']}] {m['content']}" for m in facts] or ["（なし）"])
         lines += ["", "**最近の会話の要約**"] + (
             [f"[{m['id']}] {store.fmt(m['created_at'])}: {m['content']}" for m in summaries] or ["（なし）"]
         )
         lines += ["", "**このサーバーでの追加の指定**", style or "（なし）"]
         mine = store.get_people(gid, [interaction.user.id])
         lines += ["", "**あなたの人物ノート**", (mine[0]["note"] if mine and mine[0]["note"] else None) or "（なし）"]
-        lines += ["", "消したい項目は「[id] を忘れて」「俺のノート消して」と bot に頼んでください。"]
-        chunks = split_message("\n".join(lines))
-        await interaction.response.send_message(chunks[0], ephemeral=True)
-        for chunk in chunks[1:]:
-            await interaction.followup.send(chunk, ephemeral=True)
+        lines += ["", "消したい項目は「[id] を忘れて」「俺のノート消して」と言ってくれ。"]
+        await send_chunks(interaction, "\n".join(lines))
 
-    @bot.tree.command(name="channel", description="このチャンネルでの bot の役割を表示・変更する")
+    @bot.tree.command(name="channel", description="このチャンネルでの bot の役割を表示・変更する（持ち主のみ）")
     @app_commands.describe(
         proactive="積極的に話す: 邪魔にならない限り、ほぼ全ての発言に返事をする",
         benefit_reports="優待の報告: 投稿から取得した優待を読み取って登録し、有効期限の前にリマインドする",
@@ -918,74 +1000,75 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         interaction: discord.Interaction, proactive: bool | None = None,
         benefit_reports: bool | None = None, home: bool | None = None,
     ) -> None:
+        if not await owner_only(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
         cid = interaction.channel_id or 0
         gid = interaction.guild_id or 0
         changes = {k: v for k, v in (("proactive", proactive), ("benefit_reports", benefit_reports), ("home", home)) if v is not None}
-        notice = ""
-        if changes:
-            perms = getattr(interaction.user, "guild_permissions", None)
-            if perms is None or not perms.manage_channels:
-                notice = "設定を変えるにはチャンネル管理の権限が必要です。\n\n"
-            else:
-                for flag, on in changes.items():
-                    store.set_channel_flag(gid, cid, flag, on)
-                notice = "設定を変えました。\n\n"
+        names = {"proactive": "積極的に話す", "benefit_reports": "優待の報告を読み取る", "home": "知らせの送り先"}
+        for flag, on in changes.items():
+            store.set_channel_flag(gid, cid, flag, on)
         flags = store.channel_flags(cid)
         mark = lambda on: "オン" if on else "オフ"
         home_cid = store.home_channel(gid)
+        if changes:
+            what = "このチャンネルの設定を変えた: " + "、".join(f"{names[k]}を{mark(v)}" for k, v in changes.items())
+        else:
+            what = "このチャンネルでの役割を見せる。"
         lines = [
-            notice + "**このチャンネルでの bot の役割**",
+            await say(interaction, what),
+            "",
+            "**このチャンネルでの bot の役割**",
             f"- 積極的に話す: {mark(flags['proactive'])}",
             f"- 優待の報告を読み取る: {mark(flags['benefit_reports'])}",
             f"- 知らせの送り先: {mark(flags['home'])}",
             "",
-            f"サーバーの知らせの送り先: {f'<#{home_cid}>' if home_cid else '未設定（優待の期限・適時開示の知らせを送れません）'}",
+            f"サーバーの知らせの送り先: {f'<#{home_cid}>' if home_cid else '未設定（優待の期限・適時開示の知らせを送れない）'}",
             f"画像の読み取り: {'オン' if bot.vision.enabled else 'オフ（GEMINI_API_KEY が未設定）'}",
         ]
         if not bot.can_speak(interaction.channel):  # type: ignore[arg-type]
-            lines.append("※ bot はこのチャンネルに発言する権限がないため、ここでは返事をしません。")
-        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+            lines.append("※ このチャンネルには発言する権限がないから、ここでは返事をしない。")
+        await send_chunks(interaction, "\n".join(lines))
 
-    @bot.tree.command(name="checkin", description="bot から声をかける「気にかけること」の一覧と頻度")
-    @app_commands.describe(level="声をかける頻度（変更にはサーバー管理の権限が要る）")
+    @bot.tree.command(name="checkin", description="bot から声をかける「気にかけること」の一覧と頻度（持ち主のみ）")
+    @app_commands.describe(level="声をかける頻度")
     @app_commands.choices(level=[app_commands.Choice(name=v, value=k) for k, v in FOLLOWUP_LEVEL_NAMES.items()])
     async def checkin_command(interaction: discord.Interaction, level: app_commands.Choice[str] | None = None) -> None:
+        if not await owner_only(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
         gid = interaction.guild_id or 0
-        perms = getattr(interaction.user, "guild_permissions", None)
-        notice = ""
         if level is not None:
-            if perms is None or not perms.manage_guild:
-                notice = "頻度を変えるにはサーバー管理の権限が必要です。\n\n"
-            else:
-                store.set_followup_level(gid, level.value)
-                notice = f"声かけの頻度を「{level.name}」にしました。\n\n"
+            store.set_followup_level(gid, level.value)
         cur = store.get_followup_level(gid)
         guild_cap, person_cap = FOLLOWUP_LIMITS[cur]
         items = store.list_followups(gid)
+        what = f"声かけの頻度を「{level.name}」にした。" if level is not None else "声かけの頻度と、気にかけていることを見せる。"
         lines = [
-            notice + f"**声かけの頻度**: {FOLLOWUP_LEVEL_NAMES[cur]}（1日にサーバー全体で{guild_cap}回、1人{person_cap}回まで。"
+            await say(interaction, what, keep=(level.name,) if level is not None else ()),
+            "",
+            f"**声かけの頻度**: {FOLLOWUP_LEVEL_NAMES[cur]}（1日にサーバー全体で{guild_cap}回、1人{person_cap}回まで。"
             f"{QUIET_HOURS[0]}〜{QUIET_HOURS[1]}時は送らない）",
             "", "**気にかけていること**",
         ] + ([f"[{f['id']}] {f['when']} {f['who']}: {f['topic']}" for f in items] or ["（なし）"])
-        lines += ["", "声をかけてほしくない場合は「そういうのいらない」と bot に言ってください。"]
-        chunks = split_message("\n".join(lines))
-        await interaction.response.send_message(chunks[0], ephemeral=True)
-        for chunk in chunks[1:]:
-            await interaction.followup.send(chunk, ephemeral=True)
+        lines += ["", "声をかけてほしくない人は「そういうのいらない」と言ってくれればいい。"]
+        await send_chunks(interaction, "\n".join(lines))
 
-    @bot.tree.command(name="update", description="GitHub の最新のコードに更新して、bot を再起動する（管理者のみ）")
+    @bot.tree.command(name="update", description="GitHub の最新のコードに更新して、bot を再起動する（持ち主のみ）")
     @app_commands.describe(restart="最新のときも再起動する")
     async def update_command(interaction: discord.Interaction, restart: bool = False) -> None:
-        if not await bot.is_admin(interaction.user):
-            await interaction.response.send_message("このコマンドは bot の管理者だけが使えます。", ephemeral=True)
+        if not await owner_only(interaction):
             return
+        await interaction.response.defer(ephemeral=True)
         if bot.update_lock.locked():
-            await interaction.response.send_message("いま更新中です。終わるまで待ってください。", ephemeral=True)
+            await interaction.followup.send(await say(interaction, "いま更新している最中なので、終わるまで待ってほしい。"), ephemeral=True)
             return
         async with bot.update_lock:
-            await interaction.response.send_message("GitHub から最新のコードを取得しています…", ephemeral=True)
             result = await updater.update()
-            lines = [f"**{result.message}**"]
+            restarting = result.ok and (result.changed or restart)
+            what = result.message + ("。これから再起動して、戻ったらここで知らせる。" if restarting else "。")
+            lines = [await say(interaction, what), ""]
             if result.changed:
                 lines.append(f"`{result.old}` → `{result.new}`")
                 lines += [f"- {c}" for c in result.commits[:15]]
@@ -993,12 +1076,8 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
                     lines.append(f"…ほか {len(result.commits) - 15} 件")
             if result.output:
                 lines.append(f"```\n{result.output}\n```")
-            restarting = result.ok and (result.changed or restart)
-            if restarting:
-                lines.append("再起動します。戻ったら、ここ（あなたにだけ見える返事）で知らせます。")
             log.info("/update by %s: %s %s→%s", interaction.user, result.message, result.old, result.new)
-            for chunk in split_message("\n".join(lines)):
-                await interaction.followup.send(chunk, ephemeral=True)
+            await send_chunks(interaction, "\n".join(lines).strip())
             if restarting:
                 # 戻ってきたら本人にだけ知らせるため、interaction のトークン（15分有効）を残す
                 updater.save_restart_note(RESTART_NOTE, application_id=interaction.application_id,

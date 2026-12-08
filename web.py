@@ -62,18 +62,18 @@ def enabled() -> bool:
 ROOT = Path(__file__).resolve().parent
 
 KIND_NAMES = {
-    "reply": "返事", "judge": "判定", "plan": "事前判定", "summary": "要約", "notes": "人物ノート", "checkin": "声かけ",
+    "reply": "返事", "judge": "判定", "plan": "事前判定", "summary": "要約", "notes": "人物ノート", "checkin": "声かけ", "command": "コマンドの返事",
     "benefits": "優待の読み取り", "task": "タスク", "analyze": "チャンネル分析", "vision": "画像の読み取り",
     "other": "その他",
 }
 KIND_COLORS = {
-    "reply": "#7c5cff", "judge": "#22c3ee", "plan": "#38bdf8", "summary": "#f59e0b", "notes": "#10b981", "checkin": "#ec4899",
+    "reply": "#7c5cff", "judge": "#22c3ee", "plan": "#38bdf8", "summary": "#f59e0b", "notes": "#10b981", "checkin": "#ec4899", "command": "#a3a3a3",
     "benefits": "#84cc16", "task": "#f97316", "analyze": "#a855f7", "vision": "#ff5c8a", "other": "#94a3b8",
 }
 TOOL_GROUPS = [
     ("会話・記憶", {"remember", "forget", "set_reply_style", "update_person_note", "search_messages"}),
     ("リマインダー・予定・声かけ", {"create_reminder", "create_recurring_post", "schedule_task", "list_reminders",
-                              "cancel_reminder", "add_event", "list_events", "delete_event", "add_followup",
+                              "cancel_reminder", "update_reminder", "add_event", "list_events", "delete_event", "add_followup",
                               "list_followups", "cancel_followup", "set_followups_for_me"}),
     ("チャンネル・スキル", {"list_channels", "read_channel", "find_message_link", "analyze_channel", "read_skill", "save_skill", "delete_skill"}),
     ("優待・クロス", {"add_benefit", "list_benefits", "update_benefit", "add_cross", "list_crosses", "update_cross"}),

@@ -72,6 +72,12 @@ MARKET_WORDS = re.compile(
 PLAN_SKIP_MAX_CHARS = 20  # これ以下の短い雑談は、事前の判定をせずに thinking オフで返す
 PLAN_CONTEXT_MESSAGES = 8  # 事前の判定に渡す、直近の発言の数
 BRIEF_TIMEOUT = 8  # 直近の市況の取得を待つ秒数
+SAY_TIMEOUT = 8  # スラッシュコマンドの返事の一言を待つ秒数
+BRIEF_NOTE = (
+    "（以下は bot が自動で取った今の値。返事の材料で、毎回言うものではない。"
+    "聞かれたことに関わる値だけを使い、関係ない値動きを「ちなみに」で付け足さない。"
+    "前の返事で言った値は、聞かれない限り繰り返さない）"
+)
 
 
 @dataclass
@@ -123,7 +129,8 @@ PROMISE_WHEN = re.compile(
 )
 # 文の終わりが「〜するわ」「〜で返すぞ」のような、これからのやり方を引き受ける言い方
 PROMISE_END = re.compile(
-    r"(する|やる|返す|送る|出す|まとめる|入れる|変える|直す|しとく|やっとく|しておく|そうする)(わ|ね|ぞ|よ|な|から)?\s*$"
+    r"(する|やる|返す|送る|出す|まとめる|入れる|変える|直す|しとく|やっとく|しておく|そうする|やめる|答える|書く|"
+    r"付けない|つけない|言わない|書かない|使わない)(わ|ね|ぞ|よ|な|から)?\s*$"
 )
 # 「入れといた」「保存した」のように、もう登録・保存したと言っている文（関数を呼んでいなければ事実ではない）
 CLAIM_DONE = re.compile(r"入れといた|入れておいた|入れた|入れとく|入れておく|保存し(た|と)|登録し(た|と)|仕込|セットし(た|と)|スキルにし")
@@ -138,9 +145,10 @@ PROMISE_NOTE = (
     "（schedule_task / create_reminder / create_recurring_post / add_event）も、やり方の保存（set_reply_style / save_skill / remember）も"
     "していません。このままでは、頼まれた時刻に何も起きません。\n"
     "- 頼まれている・約束したなら、今その関数を呼んで登録し、登録した日時を書いた返事に書き直す。\n"
-    "- すでにある予定のやり方・中身を変える話なら、list_reminders で確かめ、cancel_reminder で取り消してから登録し直す。\n"
+    "- すでにある予定のやり方・中身・時刻・メンションを変える話なら、list_reminders で確かめ、update_reminder で直す。\n"
     "- 予定ではなく、これからの返事の書き方・作業のやり方を変えると引き受けたなら、set_reply_style・save_skill・remember で保存する"
-    "（保存しないと次の会話では忘れる）。\n"
+    "（保存しないと次の会話では忘れる）。その指示が登録済みの予定（タスク・定期投稿・リマインダー）にも関わるなら、"
+    "list_reminders で探して update_reminder で直す（メンションをやめる、短くする、など）。\n"
     "- 登録しない・できないなら、あとでやるとは書かずに書き直す。\n"
     "- 依頼でも約束でもない（ただの質問への答え、list_reminders で確かめた既存の予定の説明、など）なら、下書きをそのまま出力する。"
 )
@@ -153,6 +161,21 @@ SCHEDULE_CUE = re.compile(
     r"(出|なっ|来|決まっ|発表され|終わっ|寄っ|始まっ|引け|閉まっ|開い)たら|\d{1,2}[:：]\d{2}に|\d{1,2}時(半)?に|\d{1,2}時(半)?ごろ|"
     r"明日|明朝|今夜|今晩|毎日|毎朝|毎晩|毎週|毎月|平日|[月火水木金土日]曜|来週|あとで|後で|定期的|これから毎|次から"
 )
+
+
+# 今後ずっと守ってほしい指示（「毎回〇〇つけるのやめて」「メンションするなと言っただろ」）。
+# 返事で保存していなければ、次の会話で忘れるので確かめ直させる
+RULE_ASK = re.compile(
+    r"やめて|やめろ|するな|言うな|付けるな|つけるな|書くな|使うな|しないで|言わないで|付けないで|つけないで|書かないで|"
+    r"使わないで|控えて"
+)
+RULE_CUE = re.compile(r"毎回|いつも|次から|今後|これから|二度と|もう|ずっと|言っただろ|言ったよね|言ったはず|前にも")
+
+
+def asks_rule(text: str) -> bool:
+    """これからずっと守ってほしいやり方・禁止の指示か。"""
+    body = text.split("[画像の内容]")[0]
+    return bool(RULE_ASK.search(body) and RULE_CUE.search(body))
 
 
 def asks_schedule(text: str) -> bool:
@@ -483,12 +506,12 @@ class DeepSeek:
         content = build_conversation(conversation, self.store, self.name)
         brief = await self.market_brief(plan)
         if brief:  # 毎回変わる内容なので、キャッシュが効くよう最後に置く
-            content += "\n\n" + brief
+            content += "\n\n" + BRIEF_NOTE + "\n" + brief
         messages.append({"role": "user", "content": content})
         base_len = len(messages)
         tools = self._tool_defs()
         text = await self._complete(messages, ctx, tools, think=plan.think)
-        asked = bool(conversation) and asks_schedule(conversation[-1].content)
+        asked = bool(conversation) and (asks_schedule(conversation[-1].content) or asks_rule(conversation[-1].content))
         if not ctx.in_task and not ctx.scheduled and not ctx.recorded and (asked or promises_later(text)):
             # 頼まれた予定を登録していない・口で約束しただけ（その時刻に何も起きない）の返事は、登録させるか書き直させる
             log.warning("予定の依頼・約束なのに登録していないため、確かめ直させます（依頼=%s）: %s", asked, text[:100])
@@ -691,6 +714,21 @@ class DeepSeek:
         text = strip_tool_markup(await self._plain(system, user, max_tokens=300, kind="checkin"))
         return None if not text or text.startswith("なし") else text
 
+    # ---- スラッシュコマンドの返事 ----
+    async def say(self, ctx: ToolContext, what: str, *, keep: tuple[str, ...] = ()) -> str:
+        """スラッシュコマンドの返事の一言を、人格の口調で書く。keep の語（時刻など）が抜けたら、失敗したら what をそのまま返す。"""
+        system = [self.system_prompt(ctx), load(PROMPTS_DIR / "COMMAND.md", name=self.name)]
+        try:
+            text = strip_tool_markup(await asyncio.wait_for(
+                self._plain(system, f"# 伝えること\n{what}", max_tokens=200, kind="command"), SAY_TIMEOUT,
+            ))
+        except Exception as e:  # 返事の言い回しだけなので、失敗しても元の文で返す
+            log.warning("スラッシュコマンドの返事を作れませんでした: %s", e)
+            return what
+        if not text or any(k not in text for k in keep):
+            return what
+        return text
+
     # ---- 人物ノート ----
     async def update_notes(
         self, session: list[LoggedMessage], people: dict[int, tuple[str, str | None]]
@@ -763,10 +801,18 @@ class DeepSeek:
             messages.append({"role": "system", "content": server})
         messages.append({"role": "system", "content": load(PROMPTS_DIR / "TASK.md", name=self.name)})
         now = self.store.now()
+        # 予定を登録した後に覚えたこと（「ブリーフィングは短く」など）は、予定の指示より新しいので、すぐ前に並べて優先させる
+        newer = [m for m in self.store.list_memories(ctx.guild_id, "fact", self.cfg.fact_limit) if m["created_at"] > registered_at]
+        later = ""
+        if newer:
+            later = (
+                "# 予定を登録した後に決まったこと（下の「実行する予定」と食い違うところは、こちらに従う）\n"
+                + "\n".join(f"- {m['content']}" for m in newer) + "\n\n"
+            )
         messages.append({
             "role": "user",
             "content": (
-                f"# 実行する予定\n{instruction}\n\n"
+                f"{later}# 実行する予定\n{instruction}\n\n"
                 f"- 頼んだ人: 〈{owner}〉\n- 登録した日時: {self.store.fmt(registered_at)}\n- 繰り返し: {repeat}\n\n"
                 f"# 現在の日時\n{now:%Y-%m-%d %H:%M}（{self.store.tz}）"
             ),

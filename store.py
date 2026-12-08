@@ -65,7 +65,7 @@ CREATE INDEX IF NOT EXISTS idx_memories_guild ON memories (guild_id, kind, creat
 CREATE TABLE IF NOT EXISTS guild_settings (
     guild_id INTEGER PRIMARY KEY,
     reply_style TEXT
-    -- followup_level は後から追加した列（Store.__init__ の _migrate を参照）
+    -- followup_level・muted_until は後から追加した列（Store.__init__ の _migrate を参照）
 );
 
 -- チャンネルごとの設定。proactive が 1 のチャンネルでは、邪魔にならない限りほぼ全ての発言に返事をする
@@ -353,6 +353,8 @@ class Store:
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(guild_settings)")}
         if "followup_level" not in cols:
             self.db.execute("ALTER TABLE guild_settings ADD COLUMN followup_level TEXT")
+        if "muted_until" not in cols:
+            self.db.execute("ALTER TABLE guild_settings ADD COLUMN muted_until INTEGER")
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(channel_settings)")}
         for col in ("benefit_reports", "home"):
             if col not in cols:
@@ -442,6 +444,25 @@ class Store:
         if cancelled:
             view["cancelled"] = self.fmt(r["cancelled_at"])
         return view
+
+    def get_reminder(self, guild_id: int, reminder_id: int) -> sqlite3.Row | None:
+        return self.db.execute(
+            "SELECT * FROM reminders WHERE id = ? AND guild_id = ? AND active = 1", (reminder_id, guild_id)
+        ).fetchone()
+
+    def update_reminder(self, guild_id: int, reminder_id: int, **fields: Any) -> bool:
+        """有効なリマインダー・定期投稿・タスクの列を書き換える（text, due_at, rule, mention_user, channel_id）。"""
+        allowed = {"text", "due_at", "rule", "mention_user", "channel_id"}
+        fields = {k: v for k, v in fields.items() if k in allowed}
+        if not fields:
+            return False
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        cur = self.db.execute(
+            f"UPDATE reminders SET {sets} WHERE id = ? AND guild_id = ? AND active = 1",
+            (*fields.values(), reminder_id, guild_id),
+        )
+        self.db.commit()
+        return cur.rowcount > 0
 
     def cancel_reminder(self, guild_id: int, reminder_id: int) -> bool:
         cur = self.db.execute(
@@ -1056,6 +1077,20 @@ class Store:
             "INSERT INTO guild_settings (guild_id, followup_level) VALUES (?, ?)"
             " ON CONFLICT(guild_id) DO UPDATE SET followup_level = excluded.followup_level",
             (guild_id, level),
+        )
+        self.db.commit()
+
+    def muted_until(self, guild_id: int) -> int | None:
+        """/quiet で黙っている間なら、その終わりの UNIX 時間。黙っていなければ None。"""
+        row = self.db.execute("SELECT muted_until FROM guild_settings WHERE guild_id = ?", (guild_id,)).fetchone()
+        until = row["muted_until"] if row else None
+        return until if until and until > time.time() else None
+
+    def set_muted_until(self, guild_id: int, until: int | None) -> None:
+        self.db.execute(
+            "INSERT INTO guild_settings (guild_id, muted_until) VALUES (?, ?)"
+            " ON CONFLICT(guild_id) DO UPDATE SET muted_until = excluded.muted_until",
+            (guild_id, until),
         )
         self.db.commit()
 

@@ -55,7 +55,7 @@ TASK_REGISTER_TOOLS = {"create_reminder", "add_followup"}
 RECORD_TOOLS = {
     "set_reply_style", "save_skill", "delete_skill", "remember", "forget", "update_person_note", "cancel_reminder",
     "delete_event", "add_benefit", "update_benefit", "add_cross", "update_cross", "watch_stock", "unwatch_stock",
-    "add_followup", "cancel_followup", "set_followups_for_me",
+    "add_followup", "cancel_followup", "set_followups_for_me", "update_reminder",
 }
 TASK_TOOL_NAMES |= {"list_channels", "read_channel", "find_message_link", "analyze_channel", "read_skill"}
 READ_CHANNEL_MAX = 300  # read_channel で一度に読む最大の発言数
@@ -294,6 +294,25 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "cancel_reminder",
         "リマインダーまたは定期投稿を取り消す。id は list_reminders で確認する。",
         {"id": {"type": "integer"}},
+        ["id"],
+    ),
+    _fn(
+        "update_reminder",
+        "登録済みのリマインダー・定期投稿・タスクの中身や設定を変える（取り消して登録し直さずに済む）。"
+        "変えたい項目だけを渡す。id は list_reminders で確認する。"
+        "「メンションしないで」「もっと短く」「時刻を17時に」「平日だけに」「このチャンネルに送って」のような、登録済みの予定についての指示で使う。",
+        {
+            "id": {"type": "integer"},
+            "text": {"type": "string", "description": "新しい本文（投稿なら投稿する文、タスクなら実行する指示の全文）。変えた部分だけでなく全文を渡す"},
+            "mention_user": {"type": "boolean", "description": "投稿するとき、登録した人にメンションするか"},
+            "freq": {"type": "string", "enum": ["daily", "weekly", "monthly"], "description": "繰り返しの周期を変えるとき（time と一緒に渡す）"},
+            "time": {"type": "string", "description": "繰り返す時刻を変えるとき 'HH:MM'"},
+            "weekdays": {"type": "array", "items": {"type": "integer"}, "description": "freq が weekly のときの曜日。0=月曜〜6=日曜"},
+            "day_of_month": {"type": "integer", "description": "freq が monthly のときの日（1〜31）"},
+            "when": {"type": "string", "description": "1回だけの予定の日時を変えるとき。" + DATETIME_DESC},
+            "date_basis": DATE_BASIS,
+            "channel": {"type": "string", "description": "送り先のチャンネルを変えるとき（チャンネル名、#名前、または ID）"},
+        },
         ["id"],
     ),
     _fn(
@@ -725,7 +744,7 @@ class ToolRunner:
             raise ValueError(
                 f"このチャンネルには同じ時刻（{rule.hour:02d}:{rule.minute:02d}）に繰り返す予定がすでにあります: "
                 + json.dumps(same, ensure_ascii=False)
-                + "。置き換えるなら cancel_reminder で取り消してから登録し直す。別の内容で両方残すなら allow_duplicate: true を付ける"
+                + "。置き換えるなら update_reminder でその予定を直す。別の内容で両方残すなら allow_duplicate: true を付ける"
             )
 
     def _when_text(self, due: int) -> str:
@@ -802,6 +821,51 @@ class ToolRunner:
     async def _t_list_reminders(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         days = max(0, min(int(a.get("finished_days") or 0), 60))
         return self.store.list_reminders(ctx.guild_id, days)
+
+    async def _t_update_reminder(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        rid = int(a["id"])
+        row = self.store.get_reminder(ctx.guild_id, rid)
+        if row is None:
+            raise ValueError("その id の有効な予定はありません。list_reminders で確かめる")
+        fields: dict[str, Any] = {}
+        if a.get("text") is not None:
+            text = str(a["text"]).strip()
+            if not text:
+                raise ValueError("text が空です")
+            fields["text"] = text
+        if a.get("mention_user") is not None:
+            fields["mention_user"] = int(bool(a["mention_user"]))
+        if a.get("channel"):
+            fields["channel_id"] = int((await self._resolve_channel(a["channel"], ctx))["id"])
+        if a.get("freq") or a.get("time"):
+            old = Rule.from_json(row["rule"]) if row["rule"] else None
+            freq = a.get("freq") or (old.freq if old else None)
+            clock = a.get("time") or (f"{old.hour:02d}:{old.minute:02d}" if old else None)
+            if not freq or not clock:
+                raise ValueError("繰り返しにするなら freq と time の両方を渡す")
+            hour, minute = (int(x) for x in str(clock).split(":"))
+            rule = Rule(
+                freq=freq, hour=hour, minute=minute,
+                weekdays=(a.get("weekdays") or (old.weekdays if old else None)) if freq == "weekly" else None,
+                day_of_month=(a.get("day_of_month") or (old.day_of_month if old else None)) if freq == "monthly" else None,
+            )
+            rule.validate()
+            same = [s for s in self._same_time_repeats(ctx, rule) if s["id"] != rid]
+            if same and not a.get("allow_duplicate"):
+                raise ValueError("同じチャンネルの同じ時刻に繰り返す予定がほかにあります: " + json.dumps(same, ensure_ascii=False))
+            fields["rule"] = rule.to_json()
+            fields["due_at"] = int(rule.next_after(self.store.now()).timestamp())
+        elif a.get("when"):
+            fields["rule"] = None
+            fields["due_at"] = self._checked_time(a, "when")
+        if not fields:
+            raise ValueError("変える項目がありません")
+        self.store.update_reminder(ctx.guild_id, rid, **fields)
+        new = self.store.get_reminder(ctx.guild_id, rid)
+        assert new is not None
+        view = self.store._reminder_view(new)
+        ctx.scheduled.append(f"予定 #{rid} を変更（{', '.join(sorted(fields))}）、次は {view['next']}")
+        return {"ok": True, "changed": sorted(fields), "reminder": view}
 
     async def _t_cancel_reminder(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         ok = self.store.cancel_reminder(ctx.guild_id, int(a["id"]))
