@@ -83,6 +83,12 @@ class ChannelSource(Protocol):
         ...
 
 
+SKILL_FORMAT_NOTE = (
+    "手順に答え方の書式があれば、返事はその書式で決められた行だけにする。書式の行の中で言ったこと（⚠️ の理由など）を、"
+    "書式の前後でもう一度説明しない。書式にない補足・注意・感想の段落を足さない。"
+)
+
+
 @dataclass
 class ToolContext:
     guild_id: int
@@ -99,6 +105,9 @@ class ToolContext:
     # 何かを保存・記録・取り消しした（RECORD_TOOLS が成功した）。「これからは〜にする」「記録した」はこれで守られるので、
     # 予定の登録がなくても約束の見落としとは扱わない
     recorded: bool = False
+    # read_channel / analyze_channel などで読んだ発言の書き手（本人と bot を除く）。
+    # 読んだ人の分の記録で about を書き忘れると話している本人の記録になってしまうので、そのときは止める
+    read_authors: set[str] = field(default_factory=set)
 
 
 def _fn(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -425,7 +434,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "code": {"type": "string", "description": "銘柄コード（4桁）。分からなければ省略する"},
             "quantity": {"type": "string", "description": "枚数や金額（例: 500円×4枚）"},
             "expires_on": {"type": "string", "description": "有効期限（YYYY-MM-DD）。分からなければ省略する"},
-            "about": {"type": "string", "description": "誰の優待か（表示名）。省略すると話している本人"},
+            "about": {"type": "string", "description": "誰の優待か（表示名）。省略すると話している本人（他のチャンネルを読んだ後は省略できない）"},
             "note": {"type": "string"},
         },
         ["company", "content"],
@@ -472,8 +481,9 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "status": {"type": "string", "enum": ["planned", "open", "closed"],
                        "description": "planned: これから建てる予定 / open: もう建てた（既定） / closed: 現渡しまで済んだ（記録だけ）"},
             "on_date": {"type": "string", "description": "約定日・現渡しの日（YYYY-MM-DD）。スクショや過去の投稿から記録するときに渡すと、権利月をその日を基準に決める（open・planned はその日以降で最初の権利日、closed はその日より前の直近の権利日）"},
-            "about": {"type": "string", "description": "誰のクロスか（表示名）。省略すると話している本人"},
+            "about": {"type": "string", "description": "誰のクロスか（表示名）。省略すると話している本人（他のチャンネルを読んだ後は省略できない）"},
             "note": {"type": "string", "description": "取得単価・手数料・貸株料など、ほかに言われたこと"},
+            "remind": {"type": "boolean", "description": "権利付最終日・現渡しのリマインドを入れるか（既定 true）。リマインドを頼まれていないときに入れない決まりなら false"},
         },
         ["code"],
     ),
@@ -502,6 +512,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "short_type": {"type": "string", "enum": ["一般", "制度", "不明"]},
             "record_date": {"type": "string", "description": "権利確定日（YYYY-MM-DD）。直すと権利付最終日なども計算し直す"},
             "note": {"type": "string"},
+            "remind": {"type": "boolean", "description": "状態・権利日を変えたときにリマインドを入れ直すか（既定 true）"},
         },
         ["id"],
     ),
@@ -588,7 +599,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
         {
             "code": {"type": "string", "description": "銘柄コード（4桁）"},
             "note": {"type": "string", "description": "監視する理由など（例: 12月にクロス予定）"},
-            "about": {"type": "string", "description": "誰の監視リストか（表示名）。省略すると話している本人"},
+            "about": {"type": "string", "description": "誰の監視リストか（表示名）。省略すると話している本人（他のチャンネルを読んだ後は省略できない）"},
         },
         ["code"],
     ),
@@ -926,6 +937,17 @@ class ToolRunner:
         known = "、".join(ctx.participants) or "なし"
         raise ValueError(f"「{name}」が誰か分かりません。会話に出てくる人: {known}")
 
+    def _resolve_owner(self, about: Any, ctx: ToolContext) -> tuple[int, str]:
+        """記録する持ち主（優待・クロス・監視リスト）を決める。
+        他のチャンネルを読んだ後は、about の省略を許さない（読んだ人の分が話している本人の記録になるのを防ぐ）。"""
+        if not str(about or "").strip() and ctx.read_authors:
+            others = "、".join(sorted(ctx.read_authors)[:10])
+            raise ValueError(
+                f"about を省略すると、話している {ctx.user_name} の記録になる。読んだチャンネルの人（{others}）の分なら "
+                f"about にその人の表示名を入れて呼び直す。{ctx.user_name} 本人の分なら about: {ctx.user_name} と書く"
+            )
+        return self._resolve(about, ctx)
+
     # ---- 気にかけること ----
     async def _t_add_followup(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         when = self.store.parse_local(a["when"])
@@ -981,7 +1003,7 @@ class ToolRunner:
         return out
 
     async def _t_add_benefit(self, a: dict[str, Any], ctx: ToolContext) -> Any:
-        uid, name = self._resolve(a.get("about"), ctx)
+        uid, name = self._resolve_owner(a.get("about"), ctx)
         code = normalize_code(a["code"]) if a.get("code") else None
         expires = _date_or_none(a.get("expires_on"))
         bid = self.store.add_benefit(
@@ -1070,6 +1092,8 @@ class ToolRunner:
             if not m.is_bot:
                 # 読んだチャンネルに出てくる人も「誰について」で名前から分かるようにする（add_cross の about など）
                 ctx.participants.setdefault(m.author_name, m.author_id)
+                if m.author_id != ctx.user_id:
+                    ctx.read_authors.add(m.author_name)
         return [m for m in msgs if m.content.strip()], images
 
     @staticmethod
@@ -1155,7 +1179,8 @@ class ToolRunner:
         skill = skills.get(str(a["name"]))
         if skill is None:
             raise ValueError("そのスキルはありません。使えるスキル: " + "、".join(s.name for s in skills.load_all()))
-        return {"name": skill.name, "手順": skill.body}
+        # 書式の決まりはシステムの指示（スキルの一覧）にもあるが、手順を読んだ直後に見える所にも置く（書式の外に補足を足しやすいため）
+        return {"name": skill.name, "手順": skill.body, "答えるときの注意": SKILL_FORMAT_NOTE}
 
     async def _t_save_skill(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         existed = skills.get(str(a["name"])) is not None
@@ -1179,7 +1204,7 @@ class ToolRunner:
         return out
 
     async def _t_add_cross(self, a: dict[str, Any], ctx: ToolContext) -> Any:
-        uid, name = self._resolve(a.get("about"), ctx)
+        uid, name = self._resolve_owner(a.get("about"), ctx)
         code = normalize_code(a["code"])
         today = self.store.now().date()
         company, warning = None, None
@@ -1200,6 +1225,7 @@ class ToolRunner:
             record = _pick_record_date(months, base, past=status == "closed", year=int(a["year"]) if a.get("year") else None)
         sched = rights_schedule(record)
         shares = int(a["shares"]) if a.get("shares") else None
+        remind = a.get("remind", True) is not False
         # 同じ人・同じ銘柄・同じ権利日のクロスがあれば、新しく作らず、言われた内容で更新する
         # （会話の履歴にある同じ話を何度も登録しないように）
         same = [r for r in self.store.list_crosses(ctx.guild_id, user_id=uid, code=code)
@@ -1214,7 +1240,8 @@ class ToolRunner:
             reminders: list[str] = []
             if "status" in fields:
                 cancel_cross_reminders(self.store, ctx.guild_id, cid)
-                reminders = schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
+                if remind:
+                    reminders = schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
             return {"ok": True, "already_recorded": True, "updated": sorted(fields),
                     "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
         cid = self.store.add_cross(
@@ -1223,7 +1250,8 @@ class ToolRunner:
             last_cum_date=str(sched["権利付最終日"]), ex_date=str(sched["権利落ち日"]), status=status,
             note=a.get("note"), source_channel_id=ctx.channel_id,
         )
-        reminders = schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
+        reminders = (schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
+                     if remind else [])
         out = {"ok": True, "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
         if warning:
             out["note"] = warning
@@ -1259,7 +1287,8 @@ class ToolRunner:
         reminders: list[str] = []
         if "status" in fields or "record_date" in fields:
             cancel_cross_reminders(self.store, ctx.guild_id, cid)
-            reminders = schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
+            if a.get("remind", True) is not False:
+                reminders = schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
         return {"ok": True, "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
 
     # ---- 株のデータ ----
@@ -1335,7 +1364,7 @@ class ToolRunner:
         return {"銘柄": f"{row['code']} {row['company']}", "題名": row["title"], "url": row["url"], "本文": text}
 
     async def _t_watch_stock(self, a: dict[str, Any], ctx: ToolContext) -> Any:
-        uid, name = self._resolve(a.get("about"), ctx)
+        uid, name = self._resolve_owner(a.get("about"), ctx)
         code = normalize_code(a["code"])
         self.store.watch(ctx.guild_id, uid, code, a.get("note"))
         return {"ok": True, "who": name, "code": code, "知らせる開示": sorted(ALERT_TAGS)}
