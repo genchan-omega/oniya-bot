@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import os
 import sys
 import time
@@ -31,7 +32,7 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 from openai import APIStatusError, OpenAIError
 
-from llm import DeepSeek, LLMConfig, Plan, history_window
+from llm import BURST_GAP, DeepSeek, LLMConfig, Plan, history_window
 from prompts import load_profile
 from store import LoggedMessage, Rule, Store
 from market import ALERT_TAGS, normalize_code
@@ -44,6 +45,8 @@ import web
 load_dotenv()
 
 log = logging.getLogger("oniya-bot")
+# 「報告する場」の投稿で、クロスのリマインドを頼んでいるか（頼まれていなければ入れない）
+ASKS_REMIND = re.compile(r"リマインド|知らせて|教えて(?:ほしい|欲しい|ね|ください|下さい)|通知して|忘れないように")
 
 DISCORD_MESSAGE_LIMIT = 2000
 LATE_NOTICE_SEC = 300  # これより遅れて送るリマインダーには「遅れて送った」と書く
@@ -68,6 +71,7 @@ CONTEXT_KEEP = int(os.getenv("CONTEXT_KEEP", "30"))
 CONVERSATION_TIMEOUT = int(os.getenv("CONVERSATION_TIMEOUT", "600"))  # 秒
 # メンションなしの発言は、続けて書かれるのを少し待ってから判定する（最後の発言にだけ返事をするため）
 JUDGE_DELAY = float(os.getenv("JUDGE_DELAY", "1.5"))
+BURST_RETRIES = 2  # 返事を作っている間に同じ人の続きが来たとき、作り直す回数の上限
 # どの発言に返事をするか。auto: 名前で呼ばれた発言や会話中の発言も判定する（既定） / mention: メンション・bot への返信だけ
 REPLY_MODE = os.getenv("REPLY_MODE", "auto").strip().lower()
 if REPLY_MODE not in {"mention", "auto"}:
@@ -120,6 +124,8 @@ class ChannelState:
     session_start: int | None = None  # 今の会話が始まった時刻（UNIX 時間）。会話中でなければ None
     history_from: int | None = None  # DeepSeek に渡す履歴の最初の発言の ID
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # 前の発言への返事にまとめて答えた発言の ID（その発言の順番が来ても、もう一度は返事をしない）
+    answered: set[int] = field(default_factory=set)
 
     def is_active(self) -> bool:
         return time.monotonic() < self.active_until
@@ -449,7 +455,7 @@ class OniyaBot(discord.Client):
     async def ingest_benefit_report(self, message: discord.Message) -> None:
         """「報告する場」の投稿から、取得した優待とクロスの出来事（建てた・予定・現渡し）を読み取って記録する。
 
-        優待は期限前に、クロスは権利付最終日・権利落ち日にリマインドする。
+        優待は期限前にリマインドする。クロスのリマインド（権利付最終日・権利落ち日）は、投稿の本文で頼まれたときだけ入れる。
         """
         if not message.guild or self.store.benefits_from_message(message.id):
             return
@@ -485,15 +491,16 @@ class OniyaBot(discord.Client):
             )
             whens = schedule_benefit_reminders(self.store, message.guild.id, bid, fallback_channel=None)
             log.info("優待を登録しました id=%s %s %s 期限=%s リマインダー=%s", bid, item["company"], item["content"], expires, whens)
-        recorded = await self.apply_cross_events(message, events)
+        recorded = await self.apply_cross_events(message, events, remind=bool(ASKS_REMIND.search(message_text(message))))
         if items or recorded:
             try:
                 await message.add_reaction("✅")  # 記録したことを投稿者に知らせる（権限がなければ何もしない）
             except discord.DiscordException:
                 pass
 
-    async def apply_cross_events(self, message: discord.Message, events: list[dict]) -> int:
-        """読み取ったクロスの出来事を、add_cross / update_cross で記録する。記録した件数を返す。"""
+    async def apply_cross_events(self, message: discord.Message, events: list[dict], *, remind: bool = False) -> int:
+        """読み取ったクロスの出来事を、add_cross / update_cross で記録する。記録した件数を返す。
+        remind が False なら、権利付最終日・権利落ち日のリマインドは入れない（頼まれていないリマインドを入れないため）。"""
         assert message.guild is not None
         gid, uid, name = message.guild.id, message.author.id, message.author.display_name
         ctx = ToolContext(guild_id=gid, channel_id=self.store.home_channel(gid) or message.channel.id,
@@ -525,6 +532,7 @@ class OniyaBot(discord.Client):
                 "short_type": e.get("short_type") if e.get("short_type") in {"一般", "制度"} else None,
                 "note": (e.get("note") or "") + "（報告する場の投稿から記録）",
             }.items() if v}
+            args["remind"] = remind
             result = await tools.run("add_cross", json.dumps(args, ensure_ascii=False), ctx)
             log.info("クロスを記録しました: %s %s %s -> %s", name, code, e["action"], result[:200])
             done += '"ok": true' in result
@@ -541,28 +549,55 @@ class OniyaBot(discord.Client):
         state.extend(conversation[-1].created_at if conversation else int(time.time()))
         return text
 
+    def burst_after(self, channel_id: int, message_id: int, author_id: int) -> list[int]:
+        """この発言の後に、同じ人が続けて書いた発言の ID（間に他の人・bot の発言が入ったら、そこまで）。"""
+        newer = [m for m in self.store.recent_messages(channel_id, 20) if m.id > message_id]
+        out, last_at = [], None
+        for m in newer:
+            if m.is_bot or m.author_id != author_id or (last_at is not None and m.created_at - last_at > BURST_GAP):
+                break
+            out.append(m.id)
+            last_at = m.created_at
+        return out
+
     async def respond(self, message: discord.Message, state: ChannelState, plan: Plan | None = None) -> None:
-        conversation = self.conversation(state, message.channel.id, message.id)
-        ctx = ToolContext(
-            guild_id=state.guild_id, channel_id=message.channel.id,
-            user_id=message.author.id, user_name=message.author.display_name,
-            participants={m.author_name: m.author_id for m in conversation if not m.is_bot},
-        )
-        async with message.channel.typing():
-            text = await self.generate(state, conversation, ctx, plan)
+        channel = message.channel
+        target = message.id
+        for attempt in range(BURST_RETRIES + 1):
+            # 返事を作り始める前に、同じ人が続けて書いた発言があれば、まとめて答える（会話の最後をそこまで伸ばす）
+            more = self.burst_after(channel.id, target, message.author.id)
+            if more:
+                if len(state.answered) > 200:  # 順番が来なかった発言の ID が溜まり続けないように
+                    state.answered.clear()
+                state.answered.update(more)
+                target = more[-1]
+            conversation = self.conversation(state, channel.id, target)
+            ctx = ToolContext(
+                guild_id=state.guild_id, channel_id=channel.id,
+                user_id=message.author.id, user_name=message.author.display_name,
+                participants={m.author_name: m.author_id for m in conversation if not m.is_bot},
+            )
+            async with channel.typing():
+                text = await self.generate(state, conversation, ctx, plan)
+            # 作っている間に同じ人の続きが来たら、送らずに作り直して1つの返事にする。
+            # ただし、予定の登録や記録をした返事は作り直さない（同じ登録を2回しないため）
+            late = self.burst_after(channel.id, target, message.author.id)
+            if not late or ctx.recorded or ctx.scheduled or attempt == BURST_RETRIES:
+                break
+            log.info("返事を作っている間に同じ人の続きが来たため、まとめて作り直します channel=%s 件数=%d", channel.id, len(late))
         if self.store.muted_until(state.guild_id):
-            log.info("返事を作っている間に /quiet されたため、送りません channel=%s", message.channel.id)
+            log.info("返事を作っている間に /quiet されたため、送りません channel=%s", channel.id)
             return
         chunks = split_message(text)
         # 返事をする発言がチャンネルの最新なら、どれへの返事か明らかなので返信を付けずに送る。
         # 考えている間に別の発言が来ていたら、どれへの返事か分かるように返信で送る。
         # 送った発言は on_message で記録される
-        if getattr(message.channel, "last_message_id", None) == message.id:
-            await message.channel.send(chunks[0])
+        if getattr(channel, "last_message_id", None) == target:
+            await channel.send(chunks[0])
         else:
-            await message.reply(chunks[0], mention_author=False)
+            await channel.get_partial_message(target).reply(chunks[0], mention_author=False)
         for chunk in chunks[1:]:
-            await message.channel.send(chunk)
+            await channel.send(chunk)
 
     async def end_conversation(self, state: ChannelState, channel_id: int) -> None:
         """会話を終え、内容を要約して記憶に残す。"""
@@ -868,6 +903,10 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         if not addressed and not named:
             await asyncio.sleep(JUDGE_DELAY)
         async with state.lock:
+            if message.id in state.answered:
+                state.answered.discard(message.id)
+                log.info("前の発言とまとめて返事をしたため、この発言には返事をしません message=%s", message.id)
+                return
             await bot.backfill(message.channel, message.channel.id)
             if not addressed and not named and bot.newer_human_message(message.channel.id, message.id):
                 return  # 後から来た発言の方で、まとめて判定する

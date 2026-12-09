@@ -269,6 +269,14 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+BURST_GAP = 120  # 同じ人の発言をまとめる間隔（秒）。これより間が空いたら別の発言として扱う
+BURST_MAX = 5
+BURST_NOTE = (
+    "（同じ人が続けて書いた発言。全部を読んで、1つの返事にまとめて答える。同じ話の続き・言い足しなら1つの答えにし、"
+    "別々の話ならそれぞれに短く答える）"
+)
+
+
 def format_line(m: LoggedMessage, store: Store, self_name: str) -> str:
     """1つの発言を「[日時] 〈発言者〉 本文」の形にする。"""
     who = f"{self_name}（あなた）" if m.is_self else m.author_name + ("（bot）" if m.is_bot else "")
@@ -304,22 +312,61 @@ def history_window(
     return window, window[0].id
 
 
+def trailing_burst(messages: list[LoggedMessage]) -> list[LoggedMessage]:
+    """最後の発言と、その直前に同じ人が続けて書いた発言（間に他の人・bot の発言がなく、BURST_GAP 秒以内の間隔）。
+    続けて書かれた発言には、まとめて1つの返事で答えるため。"""
+    if not messages:
+        return []
+    out = [messages[-1]]
+    for m in reversed(messages[:-1]):
+        if m.is_bot or m.author_id != out[0].author_id or out[0].created_at - m.created_at > BURST_GAP or len(out) >= BURST_MAX:
+            break
+        out.insert(0, m)
+    return out
+
+
+# bot の前の答えへの指摘・訂正らしい言い方。判定（JUDGE.md / PLAN.md）が見落として thinking オフ・調べずに返すと、
+# 相手に合わせて記憶から年月や数字を作ってしまうため、語の手がかりでも拾う
+CORRECTION_WORDS = re.compile(
+    r"古い|古くな|違う|違く|違わ|ちがう|ちゃう|間違|誤り|嘘|うそ|ウソ|でたらめ|デタラメ|適当(?:な|に|すぎ)|捏造|勘違い|"
+    r"訂正|正しくは|もう終わ|終わってる|とっくに|そんなことない|そうじゃな|じゃなくて|ではなく|ちゃんと調べ|調べ直|"
+    r"本当[?？に]|ほんと[?？にう]|マジで[?？]|ソースは|根拠は"
+)
+CORRECTION_LOOKBACK = 6  # 返事をする発言の前、何件以内に bot の答えがあれば「前の答えへの指摘」とみなすか
+CORRECTION_NOTE = (
+    "（最後の発言は、あなたの前の答えへの指摘・訂正かもしれない。日付・年・数字・制度やサービスの今の状態など"
+    "事実についての指摘なら、認める前にも言い返す前にも web_search で確かめ、確かめた内容で答える。"
+    "相手の言い分に合わせて、確かめていない年月・数字を書き足さない。調べても分からなければ、そう言う）"
+)
+
+
+def corrects_answer(conversation: list[LoggedMessage]) -> bool:
+    """最後の発言（続けて書いた分を含む）が、直前の bot の答えへの指摘・訂正らしいか。"""
+    burst = trailing_burst(conversation)
+    if not burst or not CORRECTION_WORDS.search(" ".join(m.content.split("[画像の内容]")[0] for m in burst)):
+        return False
+    before = conversation[: len(conversation) - len(burst)][-CORRECTION_LOOKBACK:]
+    return any(m.is_self for m in before)
+
+
 def build_conversation(messages: list[LoggedMessage], store: Store, self_name: str) -> str:
     """会話の履歴、現在の日時、返事をする発言を、この順で1つのユーザーメッセージにまとめる。
 
     履歴は返事のたびに後ろへ伸びるだけなので、前回の履歴の部分はそのままキャッシュから再利用される。
-    毎回変わる現在の日時と返事をする発言は、最後に置く。
+    毎回変わる現在の日時と返事をする発言は、最後に置く。同じ人が続けて書いた発言は、まとめて返事をする発言にする。
     """
     if not messages:
         return "（会話なし）"
-    *before, last = messages
+    burst = trailing_burst(messages)
+    before = messages[: len(messages) - len(burst)]
     parts = []
     if before:
         parts.append("# このチャンネルの会話（古い順）\n" + format_transcript(before, store, self_name))
     now = store.now()
-    parts.append(
-        f"# 返事をする発言（現在の日時: {now:%Y-%m-%d %H:%M}（{store.tz}））\n" + format_line(last, store, self_name)
-    )
+    head = f"# 返事をする発言（現在の日時: {now:%Y-%m-%d %H:%M}（{store.tz}））\n"
+    if len(burst) > 1:
+        head += BURST_NOTE + "\n"
+    parts.append(head + format_transcript(burst, store, self_name))
     return "\n\n".join(parts)
 
 
@@ -497,6 +544,9 @@ class DeepSeek:
         """
         if plan is None:
             plan = await self.plan(conversation)
+        correcting = corrects_answer(conversation)
+        if correcting and not plan.think:
+            plan.think, plan.why = True, "前の答えへの指摘"
         log.info("thinking=%s 市況=%s 銘柄=%s（%s）", "オン" if self._use_thinking(plan.think) else "オフ",
                  plan.market, ",".join(plan.codes) or "-", plan.why)
         messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt(ctx)}]
@@ -504,6 +554,8 @@ class DeepSeek:
         if server:
             messages.append({"role": "system", "content": server})
         content = build_conversation(conversation, self.store, self.name)
+        if correcting:
+            content += "\n\n" + CORRECTION_NOTE
         brief = await self.market_brief(plan)
         if brief:  # 毎回変わる内容なので、キャッシュが効くよう最後に置く
             content += "\n\n" + BRIEF_NOTE + "\n" + brief
