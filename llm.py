@@ -14,7 +14,9 @@ from typing import Any
 
 from openai import APIStatusError, AsyncOpenAI
 
+import signals
 import skills
+from signals import asks_rule, asks_schedule, promises_later
 from prompts import PROMPTS_DIR, Profile, load
 from store import LoggedMessage, Store
 from tools import TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner
@@ -55,20 +57,7 @@ FINAL_ANSWER_NOTE = (
 )
 
 
-# thinking を自動で切り替えるときに、オンにする手がかり（調べもの・計算・判断が要りそうな発言）
-THINK_WORDS = re.compile(
-    r"調べ|教えて|計算|まとめ|比較|分析|洗い出|見込み|予想|理由|なぜ|何で|なんで|どうして|どうやって|どうすれば|方法|違い|"
-    r"おすすめ|判断|確認して|検索|逆日歩|権利|クロス|優待|配当|銘柄|株価|開示|決算|現渡|一般信用|制度信用|"
-    r"リマインド|予定|登録|記録|取り消|削除|消して|全部|すべて|チャンネル|スキル|ブリーフィング|https?://"
-)
-STOCK_CODE = re.compile(r"(?<!\d)\d{4}(?!\d)")
 THINK_MIN_CHARS = 60  # これより長い発言は thinking をオンにする
-# 相場の話らしい語（今の値動きが関わるので、事前の判定に回す）
-MARKET_WORDS = re.compile(
-    r"株|相場|市況|日経|TOPIX|ドル円|円安|円高|為替|金利|ダウ|ナスダック|S&P|SOX|指数|先物|寄り|引け|ストップ|"
-    r"暴落|急落|急騰|爆上|爆下|上げ|下げ|反発|反落|含み|損切|利確|決算|IPO|PTS|チャート|地合",
-    re.IGNORECASE,
-)
 PLAN_SKIP_MAX_CHARS = 20  # これ以下の短い雑談は、事前の判定をせずに thinking オフで返す
 PLAN_CONTEXT_MESSAGES = 8  # 事前の判定に渡す、直近の発言の数
 BRIEF_TIMEOUT = 8  # 直近の市況の取得を待つ秒数
@@ -100,7 +89,7 @@ def quick_plan(text: str) -> Plan | None:
     body = text.split("[画像の内容]")[0].strip()
     if "[画像の内容]" in text or len(body) > PLAN_SKIP_MAX_CHARS:
         return None
-    if THINK_WORDS.search(body) or MARKET_WORDS.search(body) or STOCK_CODE.search(body):
+    if signals.THINK.search(body) or signals.MARKET.search(body) or signals.STOCK_CODE.search(body):
         return None
     return Plan(False, why="短い雑談")
 
@@ -112,33 +101,14 @@ def needs_thinking(text: str) -> tuple[bool, str]:
         return True, "画像つき"
     if len(body) >= THINK_MIN_CHARS:
         return True, f"長い発言（{len(body)}字）"
-    m = THINK_WORDS.search(body)
+    m = signals.THINK.search(body)
     if m:
         return True, f"「{m.group(0)}」"
-    if STOCK_CODE.search(body):
+    if signals.STOCK_CODE.search(body):
         return True, "銘柄コードらしい数字"
     return False, "短い雑談"
 
 
-# 「あとで〜する」「登録した」と書いているのに、予定を登録する関数を呼んでいない返事を見つける手がかり。
-# 1つの文の中に「いつ」と「やる・登録した」の両方があるものを、約束とみなす
-PROMISE_WHEN = re.compile(
-    r"\d{1,2}[:：]\d{2}|\d{1,2}時|明日|明朝|明後日|今夜|今晩|あとで|後で|後ほど|起きたら|出たら|なったら|"
-    r"来週|毎日|毎朝|毎晩|毎週|毎月|平日|次から|次回|今後|これから|以降|以後|時間後|分後|[月火水木金土日]曜|[（(][月火水木金土日][）)]|"
-    r"\d{1,2}/\d{1,2}|その時刻|その時|その日|朝|昼|夕方|夜"
-)
-# 文の終わりが「〜するわ」「〜で返すぞ」のような、これからのやり方を引き受ける言い方
-PROMISE_END = re.compile(
-    r"(する|やる|返す|送る|出す|まとめる|入れる|変える|直す|しとく|やっとく|しておく|そうする|やめる|答える|書く|"
-    r"付けない|つけない|言わない|書かない|使わない)(わ|ね|ぞ|よ|な|から)?\s*$"
-)
-# 「入れといた」「保存した」のように、もう登録・保存したと言っている文（関数を呼んでいなければ事実ではない）
-CLAIM_DONE = re.compile(r"入れといた|入れておいた|入れた|入れとく|入れておく|保存し(た|と)|登録し(た|と)|仕込|セットし(た|と)|スキルにし")
-PROMISE_DO = re.compile(
-    r"仕込|登録し|入れと|入れてお|入れた|セットし|予約し|送る|送っと|送ります|教える|教えと|知らせる|"
-    r"報告す|報告しと|まとめと|まとめて置|まとめておく|置いと|置いておく|投稿す|投稿しと|取りに行|見に行|"
-    r"リマインドす|リマインドしと|声かけ|まとめる|変える|変えと|直す|直しと|形にする|形で送"
-)
 PROMISE_NOTE = (
     "確認: 相手があとで・その時刻に何かをするよう頼んでいるか、今の下書きがあとで何かをする（報告する・送る・まとめる・リマインドする）・"
     "これからやり方を変えると約束している・登録したと書いているように見えますが、この返事の中で予定の登録"
@@ -154,36 +124,6 @@ PROMISE_NOTE = (
 )
 
 
-# あとで・その時刻に何かをしてほしい依頼（「〇時に教えて」「出たら知らせて」「毎朝送って」「明日リマインドして」）。
-# 返事で予定を登録していなければ、登録し忘れとして確かめ直させる
-SCHEDULE_ASK = re.compile(r"リマインド|教えて|知らせて|報告して|送って|投稿して|まとめて|まとめと|連絡して|調べて|声かけて|通知して")
-SCHEDULE_CUE = re.compile(
-    r"(出|なっ|来|決まっ|発表され|終わっ|寄っ|始まっ|引け|閉まっ|開い)たら|\d{1,2}[:：]\d{2}に|\d{1,2}時(半)?に|\d{1,2}時(半)?ごろ|"
-    r"明日|明朝|今夜|今晩|毎日|毎朝|毎晩|毎週|毎月|平日|[月火水木金土日]曜|来週|あとで|後で|定期的|これから毎|次から"
-)
-
-
-# 今後ずっと守ってほしい指示（「毎回〇〇つけるのやめて」「メンションするなと言っただろ」）。
-# 返事で保存していなければ、次の会話で忘れるので確かめ直させる
-RULE_ASK = re.compile(
-    r"やめて|やめろ|するな|言うな|付けるな|つけるな|書くな|使うな|しないで|言わないで|付けないで|つけないで|書かないで|"
-    r"使わないで|控えて"
-)
-RULE_CUE = re.compile(r"毎回|いつも|次から|今後|これから|二度と|もう|ずっと|言っただろ|言ったよね|言ったはず|前にも")
-
-
-def asks_rule(text: str) -> bool:
-    """これからずっと守ってほしいやり方・禁止の指示か。"""
-    body = text.split("[画像の内容]")[0]
-    return bool(RULE_ASK.search(body) and RULE_CUE.search(body))
-
-
-def asks_schedule(text: str) -> bool:
-    """あとで・その時刻に何かをする依頼か。"""
-    body = text.split("[画像の内容]")[0]
-    return bool(SCHEDULE_ASK.search(body) and SCHEDULE_CUE.search(body))
-
-
 def tool_results_note(turns: list[Any]) -> list[dict[str, Any]]:
     """関数の呼び出しと結果のやり取りを、1つのシステムの指示（文章）にまとめる。なければ空。"""
     lines: list[str] = []
@@ -197,22 +137,6 @@ def tool_results_note(turns: list[Any]) -> list[dict[str, Any]]:
         elif m.get("role") == "tool":
             lines.append(str(m.get("content"))[:4000])
     return [{"role": "system", "content": "# この返事のためにすでに実行した関数と結果\n" + "\n".join(lines)}] if lines else []
-
-
-CONDITIONAL_OFFER = re.compile(r"くれれば|くれたら|言ってくれ|教えてくれ|なら[、,]|ば[、,]")
-
-
-def promises_later(text: str) -> bool:
-    """「23:45に報告する」「仕込んどく」のように、あとでやると約束している（または登録したと言っている）文があるか。
-    「建てたら教えてくれれば、リマインドも入れとくわ」のような、相手が何かしたらやるという申し出は約束に数えない。"""
-    for sentence in re.split(r"[。！？!?\n]", text):
-        if CONDITIONAL_OFFER.search(sentence):
-            continue
-        if PROMISE_WHEN.search(sentence) and (PROMISE_DO.search(sentence) or PROMISE_END.search(sentence)):
-            return True
-        if CLAIM_DONE.search(sentence):
-            return True
-    return False
 
 
 CUT_NOTE = "\n\n（長くなったので、ここで切りました。続きが必要なら「続き」と言ってください）"
@@ -325,13 +249,6 @@ def trailing_burst(messages: list[LoggedMessage]) -> list[LoggedMessage]:
     return out
 
 
-# bot の前の答えへの指摘・訂正らしい言い方。判定（JUDGE.md / PLAN.md）が見落として thinking オフ・調べずに返すと、
-# 相手に合わせて記憶から年月や数字を作ってしまうため、語の手がかりでも拾う
-CORRECTION_WORDS = re.compile(
-    r"古い|古くな|違う|違く|違わ|ちがう|ちゃう|間違|誤り|嘘|うそ|ウソ|でたらめ|デタラメ|適当(?:な|に|すぎ)|捏造|勘違い|"
-    r"訂正|正しくは|もう終わ|終わってる|とっくに|そんなことない|そうじゃな|じゃなくて|ではなく|ちゃんと調べ|調べ直|"
-    r"本当[?？に]|ほんと[?？にう]|マジで[?？]|ソースは|根拠は"
-)
 CORRECTION_LOOKBACK = 6  # 返事をする発言の前、何件以内に bot の答えがあれば「前の答えへの指摘」とみなすか
 CORRECTION_NOTE = (
     "（最後の発言は、あなたの前の答えへの指摘・訂正かもしれない。日付・年・数字・制度やサービスの今の状態など"
@@ -343,7 +260,7 @@ CORRECTION_NOTE = (
 def corrects_answer(conversation: list[LoggedMessage]) -> bool:
     """最後の発言（続けて書いた分を含む）が、直前の bot の答えへの指摘・訂正らしいか。"""
     burst = trailing_burst(conversation)
-    if not burst or not CORRECTION_WORDS.search(" ".join(m.content.split("[画像の内容]")[0] for m in burst)):
+    if not burst or not signals.corrects([m.content for m in burst]):
         return False
     before = conversation[: len(conversation) - len(burst)][-CORRECTION_LOOKBACK:]
     return any(m.is_self for m in before)
@@ -525,7 +442,7 @@ class DeepSeek:
         except Exception as e:  # 判定に失敗しても返事は止めない（語の手がかりで決める）
             log.warning("事前の判定に失敗しました: %s", e)
             think, why = needs_thinking(conversation[-1].content)
-            return Plan(think, market=bool(MARKET_WORDS.search(conversation[-1].content)), why=why)
+            return Plan(think, market=bool(signals.MARKET.search(conversation[-1].content)), why=why)
 
     async def market_brief(self, plan: Plan) -> str:
         """直近の市況と話題の銘柄の今の値。取れなければ空。"""

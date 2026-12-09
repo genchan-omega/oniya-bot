@@ -39,6 +39,7 @@ from market import ALERT_TAGS, normalize_code
 from tools import ToolContext, schedule_benefit_reminders
 from vision import IMAGE_TYPES, Vision
 import applog
+import signals
 import updater
 import web
 
@@ -46,7 +47,6 @@ load_dotenv()
 
 log = logging.getLogger("oniya-bot")
 # 「報告する場」の投稿で、クロスのリマインドを頼んでいるか（頼まれていなければ入れない）
-ASKS_REMIND = re.compile(r"リマインド|知らせて|教えて(?:ほしい|欲しい|ね|ください|下さい)|通知して|忘れないように")
 
 DISCORD_MESSAGE_LIMIT = 2000
 LATE_NOTICE_SEC = 300  # これより遅れて送るリマインダーには「遅れて送った」と書く
@@ -519,7 +519,7 @@ class OniyaBot(discord.Client):
             )
             whens = schedule_benefit_reminders(self.store, message.guild.id, bid, fallback_channel=None)
             log.info("優待を登録しました id=%s %s %s 期限=%s リマインダー=%s", bid, item["company"], item["content"], expires, whens)
-        recorded = await self.apply_cross_events(message, events, remind=bool(ASKS_REMIND.search(message_text(message))))
+        recorded = await self.apply_cross_events(message, events, remind=signals.asks_remind(message_text(message)))
         if items or recorded:
             try:
                 await message.add_reaction("✅")  # 記録したことを投稿者に知らせる（権限がなければ何もしない）
