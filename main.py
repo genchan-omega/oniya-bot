@@ -34,7 +34,7 @@ from openai import APIStatusError, OpenAIError
 
 from llm import BURST_GAP, DeepSeek, LLMConfig, Plan, history_window
 from prompts import load_profile
-from store import LoggedMessage, Rule, Store
+from store import WEEKDAYS_JA, LoggedMessage, Rule, Store
 from market import ALERT_TAGS, normalize_code
 from tools import ToolContext, schedule_benefit_reminders
 from vision import IMAGE_TYPES, Vision
@@ -148,6 +148,34 @@ def split_message(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
     if text.strip():
         chunks.append(text)
     return chunks or ["(空の応答)"]
+
+
+REMINDER_TEXT_CHARS = 80  # 一覧に出す、リマインドの文章の長さ
+
+
+def format_reminder_list(rows: list, store: Store) -> list[str]:
+    """これから送るリマインダーを、日付ごとにまとめた行にする（/reminders 用）。"""
+    lines: list[str] = []
+    day = None
+    for r in rows:
+        due = datetime.fromtimestamp(r["due_at"], store.tz)
+        label = f"{due:%m/%d}({WEEKDAYS_JA[due.weekday()]})"
+        if label != day:
+            if day is not None:
+                lines.append("")
+            lines.append(f"**{label}**")
+            day = label
+        text = " ".join(str(r["text"]).split())
+        if len(text) > REMINDER_TEXT_CHARS:
+            text = text[:REMINDER_TEXT_CHARS] + "…"
+        tags = []
+        if r["rule"]:
+            tags.append(Rule.from_json(r["rule"]).describe())
+        if r["mode"] == "task":
+            tags.append("その時刻に調べて動く")
+        extra = f"〔{'、'.join(tags)}〕" if tags else ""
+        lines.append(f"- {due:%H:%M} <#{r['channel_id']}> <@{r['user_id']}> {extra}{text}（#{r['id']}）")
+    return lines
 
 
 def describe_api_error(e: Exception) -> str:
@@ -997,6 +1025,22 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         await interaction.followup.send(await say(
             interaction, "黙るのをやめて、また普通に話す。" if was else "今は黙っていない（いつもどおり話している）。",
         ))
+
+    @bot.tree.command(name="reminders", description="登録されているリマインダー・定期投稿・タスクの一覧（誰でも使える）")
+    async def reminders_command(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        rows = store.upcoming_reminders(interaction.guild_id or 0)
+        if not rows:
+            await interaction.followup.send(await say(interaction, "登録されているリマインドは今はない。"), ephemeral=True)
+            return
+        lines = [
+            await say(interaction, f"登録されているリマインドを、近い順に見せる（{len(rows)}件）。", keep=(f"{len(rows)}件",)),
+            "",
+            *format_reminder_list(rows, store),
+            "",
+            "変えたい・取り消したいものは「#番号 を消して」「#番号 を9時にして」と言ってくれ。",
+        ]
+        await send_chunks(interaction, "\n".join(lines))
 
     @bot.tree.command(name="reset", description="このチャンネルでの会話を終える（持ち主のみ）")
     async def reset_command(interaction: discord.Interaction) -> None:

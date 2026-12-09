@@ -414,6 +414,12 @@ class Store:
             ).fetchall()
         return [self._reminder_view(r) for r in rows]
 
+    def upcoming_reminders(self, guild_id: int) -> list[sqlite3.Row]:
+        """登録されていて、これから送るリマインダー・定期投稿・タスク（次の時刻が早い順）。"""
+        return self.db.execute(
+            "SELECT * FROM reminders WHERE guild_id = ? AND active = 1 ORDER BY due_at, id", (guild_id,)
+        ).fetchall()
+
     def record_run(self, reminder_id: int, result: str, at: int | None = None) -> None:
         """リマインダー・タスクを実行した記録を残す（「あれ動いた？」に答えるため）。"""
         self.db.execute(
