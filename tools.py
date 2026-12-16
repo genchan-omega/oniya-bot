@@ -59,6 +59,12 @@ RECORD_TOOLS = {
 }
 TASK_TOOL_NAMES |= {"list_channels", "read_channel", "find_message_link", "analyze_channel", "read_skill"}
 READ_CHANNEL_MAX = 300  # read_channel で一度に読む最大の発言数
+# 他のチャンネルの1発言として渡す最大文字数（画像の書き起こしを含む）。以前は read_channel で700字に切っていて、
+# 注文一覧のスクショの書き起こしが途中で「…」になり、写っている注文を「写っていない」と答えた（2026-12-16）
+MESSAGE_MAX_CHARS = 4000
+READ_CHANNEL_TEXT_BUDGET = 14000  # read_channel で返す発言の合計の目安（RESULT_MAX_CHARS に収まるように）
+READ_CHANNEL_MIN_CHARS = 700  # 発言が多くても、1発言にこれだけは渡す
+CLIPPED_NOTE = "…（長いのでここから先を省いた。keyword や limit で絞って読み直せば全部読める）"
 ANALYZE_DEFAULT_MESSAGES = 3000  # analyze_channel で読む発言数の既定（新しい方から）
 ANALYZE_MAX_MESSAGES = 10000
 READ_IMAGE_BUDGET = 60  # read_channel の1回で新しく読む画像付きの発言の数
@@ -1109,10 +1115,14 @@ class ToolRunner:
             )
         return out
 
-    def _line(self, m: LoggedMessage, max_chars: int) -> str:
-        text = " / ".join(line for line in m.content.splitlines() if line.strip())
+    @staticmethod
+    def _flat(m: LoggedMessage) -> str:
+        return " / ".join(line for line in m.content.splitlines() if line.strip())
+
+    def _line(self, m: LoggedMessage, max_chars: int = MESSAGE_MAX_CHARS) -> str:
+        text = self._flat(m)
         if len(text) > max_chars:
-            text = text[:max_chars] + "…"
+            text = text[:max_chars] + CLIPPED_NOTE  # 省いたことを書く（書き起こしが途中までしかない、と取り違えないように）
         who = f"{m.author_name}（bot）" if m.is_bot else m.author_name
         return f"[{datetime.fromtimestamp(m.created_at, self.store.tz):%Y-%m-%d %H:%M}] {who}: {text}"
 
@@ -1124,7 +1134,8 @@ class ToolRunner:
         msgs, images = await self._history(channel, a.get("days"), READ_CHANNEL_MAX if keyword else limit, budget, ctx)
         if keyword:
             msgs = [m for m in msgs if keyword.lower() in m.content.lower()][-limit:]
-        return {"channel": channel["name"], "件数": len(msgs), "発言": [self._line(m, 700) for m in msgs],
+        cap = fit_chars([len(self._flat(m)) for m in msgs], READ_CHANNEL_TEXT_BUDGET, READ_CHANNEL_MIN_CHARS, MESSAGE_MAX_CHARS)
+        return {"channel": channel["name"], "件数": len(msgs), "発言": [self._line(m, cap) for m in msgs],
                 **self._image_note(images)}
 
     async def _t_find_message_link(self, a: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1161,7 +1172,7 @@ class ToolRunner:
         msgs, images = await self._history(channel, a.get("days"), limit, budget, ctx)
         if not msgs:
             return {"channel": channel["name"], "読んだ発言": 0, "抜き出した内容": "（発言がありません）"}
-        lines = [self._line(m, 1500) for m in msgs]
+        lines = [self._line(m) for m in msgs]
         result = await self.llm.analyze_lines(lines, str(a["instruction"]), channel_name=channel["name"])
         out = {
             "channel": channel["name"],
@@ -1425,6 +1436,15 @@ def _next_rights_month(rights_text: str, today: date) -> int | None:
         if m >= today.month:
             return m
     return months[0]
+
+
+def fit_chars(lengths: list[int], budget: int, floor: int, ceiling: int) -> int:
+    """発言ごとの文字数の上限を決める。短い発言は全部渡し、長い発言だけを切って、合計が budget に収まるようにする
+    （ただし floor より短くはしない）。発言が少なければ ceiling まで渡す。"""
+    cap = ceiling
+    while cap > floor and sum(min(n, cap) for n in lengths) > budget:
+        cap = max(floor, int(cap * 0.8))
+    return cap
 
 
 def benefit_reminder_text(r: Any, days_before: int) -> str:

@@ -27,3 +27,32 @@ class OwnerGuard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChannelLines(unittest.TestCase):
+    """他のチャンネルの発言の渡し方: 画像の書き起こしつきの長い投稿を、途中で切らない。"""
+
+    def setUp(self):
+        self.runner = tools.ToolRunner("", new_store("lines.db"))
+
+    def test_long_post_with_image_is_kept_when_reading_a_few(self):
+        from tests.support import msg
+        post = msg("楽天無期限最終日\n[画像の内容]\n" + "\n".join(f"注文番号：{n:04d} 信用新規売建 一般(無期限) 100株" * 3 for n in range(670, 686)))
+        cap = tools.fit_chars([len(self.runner._flat(post))], tools.READ_CHANNEL_TEXT_BUDGET,
+                              tools.READ_CHANNEL_MIN_CHARS, tools.MESSAGE_MAX_CHARS)
+        line = self.runner._line(post, cap)
+        self.assertIn("0685", line)  # 最後の注文まで渡す（以前は700字で切れて、後ろの注文が無いと答えた）
+        self.assertNotIn(tools.CLIPPED_NOTE, line)
+
+    def test_clipped_lines_say_so(self):
+        from tests.support import msg
+        line = self.runner._line(msg("あ" * 50), 10)
+        self.assertTrue(line.endswith(tools.CLIPPED_NOTE))
+
+    def test_fit_keeps_short_messages_and_total_budget(self):
+        lengths = [100] * 50 + [5000]
+        cap = tools.fit_chars(lengths, 14000, 700, 4000)
+        self.assertLessEqual(sum(min(n, cap) for n in lengths), 14000)
+        self.assertGreaterEqual(cap, 700)
+        self.assertEqual(tools.fit_chars([3000], 14000, 700, 4000), 4000)
+        self.assertEqual(tools.fit_chars([3000] * 300, 14000, 700, 4000), 700)  # 多すぎるときは下限まで

@@ -447,9 +447,10 @@ class OniyaBot(discord.Client):
         if text is None:
             if not self.vision.enabled:
                 return None
-            text = await self.vision.describe(images)
-            if text:
-                self.store.save_image_text(message.id, message.channel.id, text)
+            transcript = await self.vision.describe(images)
+            text = transcript.text if transcript else None
+            if transcript:
+                self.store.save_image_text(message.id, message.channel.id, transcript.text)
         self.image_text[message.id] = text
         if len(self.image_text) > 500:
             self.image_text.pop(next(iter(self.image_text)))
@@ -468,11 +469,11 @@ class OniyaBot(discord.Client):
             async with sem:
                 if failures >= IMAGE_MAX_FAILURES:
                     return
-                text = await self.vision.describe(images)
-            if text:
+                transcript = await self.vision.describe(images)
+            if transcript:
                 failures = 0
-                self.store.save_image_text(mid, channel_id, text)
-                out[mid] = text
+                self.store.save_image_text(mid, channel_id, transcript.text)
+                out[mid] = transcript.text
             else:
                 failures += 1
 

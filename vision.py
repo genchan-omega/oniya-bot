@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import aiohttp
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, OpenAIError
@@ -24,6 +25,21 @@ DEFAULT_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 REQUEST_TIMEOUT = 30.0  # 1つのモデルを待つ秒数。待っている間はチャンネルの返事も止まるため短めにする
 # このエラーなら次のモデルで読み直す（混雑・回数制限・モデルの廃止・サーバーの不調）
 RETRY_STATUS = {404, 429, 500, 502, 503, 504}
+# 書き起こしの最大トークン数。注文一覧のスクショ（6件など）は2000では足りず、途中で切れていた（2026-12-16）
+MAX_OUTPUT_TOKENS = 8192
+# 上限で止まったら、続きを頼んで何回まで分けて受け取るか（1回ごとに画像も送り直すので、回数制限を1回分使う）
+MAX_PARTS = 4
+CONTINUE_PROMPT = "続きを、途切れたところの直後から書いてください。すでに書いた部分は繰り返さず、前置きも書かないでください。"
+# 分けて受け取っても最後まで書き起こせなかったときに、末尾に書き足す（読む側が「写っていない」と取り違えないように）
+TRUNCATED_NOTE = "（書き起こしはここで途切れた。この先は読み取れていない）"
+
+
+@dataclass
+class Transcript:
+    """画像の書き起こし。complete が False なら、出力の上限で途中で切れている。"""
+
+    text: str
+    complete: bool = True
 
 PROMPT = (
     "Discord に投稿された画像です。後で文章だけを読む別の AI が使えるよう、日本語で書き起こしてください。\n"
@@ -57,8 +73,11 @@ class Vision:
     def enabled(self) -> bool:
         return self.client is not None
 
-    async def describe(self, images: list[tuple[str, str]]) -> str | None:
-        """(URL, MIME タイプ) の画像を読み取って書き起こす。読めなければ None。"""
+    async def describe(self, images: list[tuple[str, str]]) -> Transcript | None:
+        """(URL, MIME タイプ) の画像を読み取って書き起こす。読めなければ None。
+
+        出力の上限で止まったら、続きを頼んで小分けに受け取り、つなげる（MAX_PARTS 回まで）。
+        それでも終わらなければ、途中までに TRUNCATED_NOTE を付けて、complete=False で返す。"""
         if not self.client or not images:
             return None
         parts: list[dict] = [{"type": "text", "text": PROMPT}]
@@ -77,13 +96,13 @@ class Vision:
                 parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}})
         if len(parts) == 1:
             return None
+        return await self.transcribe(parts)
+
+    async def transcribe(self, parts: list[dict]) -> Transcript | None:
+        """読み取りの指示と画像（parts）を、モデルを順に試して書き起こす。"""
         for model in self.models:
             try:
-                res = await self.client.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": parts}],
-                    max_tokens=2000,
-                )
+                got = await self._transcribe_with(model, parts)
             except (APITimeoutError, APIConnectionError) as e:
                 log.warning("画像の読み取りに失敗しました model=%s: %s", model, type(e).__name__)
                 continue
@@ -95,16 +114,48 @@ class Vision:
             except OpenAIError:
                 log.exception("画像の読み取りに失敗しました model=%s", model)
                 return None
-            text = (res.choices[0].message.content or "").strip()
+            return got
+        log.error("どのモデルでも画像を読み取れませんでした: %s", ", ".join(self.models))
+        return None
+
+    async def _transcribe_with(self, model: str, parts: list[dict]) -> Transcript | None:
+        """1つのモデルで書き起こす。出力の上限で止まったら、続きを頼んで MAX_PARTS 回まで分けて受け取り、つなげる。
+        1回目の呼び出しの失敗はそのまま投げる（呼ぶ側が次のモデルで読み直す）。"""
+        messages: list[dict] = [{"role": "user", "content": parts}]
+        text = ""
+        for n in range(1, MAX_PARTS + 1):
+            try:
+                res = await self.client.chat.completions.create(model=model, messages=messages, max_tokens=MAX_OUTPUT_TOKENS)
+            except OpenAIError:
+                if not text:
+                    raise
+                log.warning("書き起こしの続きを受け取れませんでした model=%s parts=%d chars=%d", model, n - 1, len(text))
+                return Transcript(text.rstrip() + "\n" + TRUNCATED_NOTE, complete=False)
             if self.on_usage and res.usage:
                 try:
                     self.on_usage(model, res.usage.prompt_tokens or 0, res.usage.completion_tokens or 0)
                 except Exception:
                     log.exception("使用量を記録できませんでした")
-            log.info("画像を読み取りました model=%s images=%d chars=%d", model, len(parts) - 1, len(text))
-            return text or None
-        log.error("どのモデルでも画像を読み取れませんでした: %s", ", ".join(self.models))
-        return None
+            text = join_parts(text, res.choices[0].message.content or "")
+            if res.choices[0].finish_reason != "length":
+                log.info("画像を読み取りました model=%s images=%d parts=%d chars=%d", model, len(parts) - 1, n, len(text))
+                return Transcript(text.strip()) if text.strip() else None
+            log.info("書き起こしが出力の上限で止まったので、続きを頼みます model=%s part=%d chars=%d", model, n, len(text))
+            messages = [
+                {"role": "user", "content": parts},
+                {"role": "assistant", "content": text},
+                {"role": "user", "content": CONTINUE_PROMPT},
+            ]
+        log.warning("%d回に分けても書き起こしが終わりませんでした model=%s chars=%d", MAX_PARTS, model, len(text))
+        return Transcript(text.rstrip() + "\n" + TRUNCATED_NOTE, complete=False)
+
+
+def join_parts(done: str, piece: str) -> str:
+    """分けて受け取った書き起こしをつなぐ。続きの頭で、前の末尾を繰り返していたら、その分を除く。"""
+    for k in range(min(len(done), len(piece), 300), 5, -1):  # 6字以上の重なりだけを繰り返しとみなす
+        if done.endswith(piece[:k]):
+            return done + piece[k:]
+    return done + piece
 
 
 def _error_message(e: APIStatusError) -> str:
