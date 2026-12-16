@@ -1,5 +1,6 @@
 """関数（tools.py）の守り: 他のチャンネルを読んだ後に about を省いた記録は止める。"""
 
+import asyncio
 import unittest
 
 from tests.support import new_store
@@ -78,3 +79,23 @@ class RecordNames(unittest.TestCase):
         runner = tools.ToolRunner("", store)
         ctx = tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし")
         self.assertEqual(runner._resolve("かずき", ctx), (6538, "かずき"))
+
+
+class PersonNotes(unittest.TestCase):
+    """人物ノートを上限で切るときに、行の途中で終わらせない（「12/16、ペッ」になっていた）。"""
+
+    NOTE = "\n".join(["- 〈はだしのゲンちゃんω〉と呼ばれている"] + [f"- 12/{d:02d}、クロスの指示についての長めのメモ" + "あ" * 20 for d in range(1, 17)])
+
+    def test_cut_keeps_first_and_newest_whole_lines(self):
+        short = tools.fit_note(self.NOTE)
+        self.assertLessEqual(len(short), tools.NOTE_MAX_CHARS)
+        lines = short.splitlines()
+        self.assertEqual(lines[0], "- 〈はだしのゲンちゃんω〉と呼ばれている")
+        self.assertTrue(lines[-1].startswith("- 12/16、"))
+        self.assertTrue(all(line in self.NOTE.splitlines() for line in lines))  # どの行も途中で切れていない
+
+    def test_tool_asks_to_rewrite_long_notes(self):
+        runner = tools.ToolRunner("", new_store("notes.db"))
+        ctx = tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし")
+        with self.assertRaises(ValueError):
+            asyncio.run(runner._t_update_person_note({"note": self.NOTE}, ctx))

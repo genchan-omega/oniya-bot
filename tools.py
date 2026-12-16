@@ -981,7 +981,9 @@ class ToolRunner:
 
     async def _t_update_person_note(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         uid, name = self._resolve(a.get("about"), ctx)
-        note = str(a.get("note") or "").strip()[:NOTE_MAX_CHARS]
+        note = str(a.get("note") or "").strip()
+        if len(note) > NOTE_MAX_CHARS:  # 黙って切ると行の途中で終わる（「12/16、ペッ」）ので、書き直させる
+            raise ValueError(f"ノートが{len(note)}字あり、長すぎる。古い・細かい行を削って{NOTE_MAX_CHARS}字以内に書き直し、呼び直す")
         self.store.set_note(ctx.guild_id, uid, name, note or None)
         return {"ok": True, "who": name, "cleared": not note}
 
@@ -1436,6 +1438,25 @@ def _next_rights_month(rights_text: str, today: date) -> int | None:
         if m >= today.month:
             return m
     return months[0]
+
+
+def fit_note(note: str, limit: int = NOTE_MAX_CHARS) -> str:
+    """人物ノートを limit 字以内にする。行の途中では切らず、1行目（呼ばれ方）と新しい行（後ろの行）を残す。"""
+    note = note.strip()
+    if len(note) <= limit:
+        return note
+    lines = [line for line in note.splitlines() if line.strip()]
+    head, rest = lines[0], lines[1:]
+    if len(head) > limit:
+        return head[: limit - 1] + "…"
+    kept: list[str] = []
+    size = len(head)
+    for line in reversed(rest):
+        if size + 1 + len(line) > limit:
+            break
+        kept.insert(0, line)
+        size += 1 + len(line)
+    return "\n".join([head, *kept])
 
 
 def fit_chars(lengths: list[int], budget: int, floor: int, ceiling: int) -> int:

@@ -16,7 +16,7 @@ import skills
 from prompts import PROFILES_DIR, PROMPTS_DIR, render
 
 ROOT = PROMPTS_DIR.parent
-VARIABLES = {"name", "model", "max_chars", "channel", "instruction", "part"}  # llm.py が渡す変数
+VARIABLES = {"name", "model", "max_chars", "channel", "instruction", "part", "limit"}  # llm.py が渡す変数
 # 毎回のシステムの指示に入るもの（llm.DeepSeek.system_prompt）。いつも入れるスキル（always）の本文も足す
 SYSTEM_FILES = [PROMPTS_DIR / "RULES.md", PROMPTS_DIR / "TOOLS.md", *sorted(PROFILES_DIR.glob("*/SOUL.md")),
                 *sorted(PROFILES_DIR.glob("*/examples/*.md"))]

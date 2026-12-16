@@ -19,7 +19,7 @@ import skills
 from signals import asks_rule, asks_schedule, promises_later
 from prompts import PROMPTS_DIR, Profile, load
 from store import LoggedMessage, Store
-from tools import TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner
+from tools import NOTE_MAX_CHARS, TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner, fit_note
 import when as when_check
 
 log = logging.getLogger("oniya-bot.llm")
@@ -30,6 +30,7 @@ REPLY_PREVIEW_CHARS = 200  # 返信先の本文として表示する最大文字
 LINE_MAX_CHARS = 1500  # 会話の1発言として渡す最大文字数
 ANALYZE_CHUNK_CHARS = 30000  # analyze_channel で1回に読ませる記録の文字数
 ANALYZE_CONCURRENCY = 4  # analyze_channel で同時に読ませる数
+NOTE_TARGET_CHARS = 300  # 人物ノートを縮めるときの目安（NOTES.md と同じ。上限は tools.NOTE_MAX_CHARS）
 ANALYZE_REDUCE_OVER = 14000  # 抜き出した結果の合計がこれを超えたら、もう1回まとめさせる
 
 
@@ -730,8 +731,23 @@ class DeepSeek:
             except (TypeError, ValueError):
                 continue
             if uid in people and isinstance(note, str) and note.strip() and note.strip() != (people[uid][1] or ""):
-                out[uid] = note.strip()[:400]
+                out[uid] = await self._fit_note(note.strip())
         return out
+
+    async def _fit_note(self, note: str) -> str:
+        """長すぎる人物ノートを縮める。以前は400字で切っていて、最後の行が「12/16、ペッ」のように途中で終わった。
+        まず DeepSeek に縮めさせ、それでも長ければ、行の途中では切らずに古い行から落とす。"""
+        if len(note) <= NOTE_MAX_CHARS:
+            return note
+        log.info("人物ノートが長すぎるので縮めます: %d字", len(note))
+        try:
+            short = await self._plain(
+                [load(PROMPTS_DIR / "NOTES_SHORTEN.md", limit=str(NOTE_TARGET_CHARS))], note, max_tokens=800, kind="notes",
+            )
+        except Exception as e:
+            log.warning("人物ノートを縮められませんでした: %s", e)
+            short = ""
+        return fit_note(short.strip() if short.strip() else note)
 
     # ---- 予定のタスク ----
     async def extract_benefits(self, text: str, *, author: str, posted_at: str) -> list[dict[str, Any]]:
