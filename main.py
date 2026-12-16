@@ -231,6 +231,22 @@ class DiscordChannels:
         self.members[(guild.id, user_id)] = (time.monotonic(), member)
         return member
 
+    async def _server_names(self, guild: discord.Guild | None, raw: list[discord.Message]) -> dict[int, str]:
+        """過去の発言の書き手の、このサーバーでの表示名（ニックネーム）。
+
+        API で取った過去の発言の書き手は、サーバーのニックネームを持たない（Discord 全体の表示名になる）。
+        そのままだと、会話では「かずき」と呼ばれている人が「あずき」と出て、名前から誰か分からなくなる（2026-12-16）。
+        書き手ごとにメンバーを引き直して、ニックネームに揃える。見えた名前は記録（クロス・優待など）の表示名にも反映する。"""
+        if guild is None:
+            return {}
+        out: dict[int, str] = {}
+        for uid in {m.author.id for m in raw if not m.author.bot and not isinstance(m.author, discord.Member)}:
+            member = await self._member(guild, uid)
+            if member is not None:
+                out[uid] = member.display_name
+                self.bot.store.touch_person(guild.id, uid, member.display_name)
+        return out
+
     async def readable_channels(self, guild_id: int, user_id: int) -> list[dict]:
         guild = self.bot.get_guild(guild_id)
         if guild is None:
@@ -275,9 +291,11 @@ class DiscordChannels:
             stats["今回読んだ"] = len(got)
             stats["読み取り済み"] = len(known)
         stats["未読"] = len(images) - len(known)
+        names = await self._server_names(getattr(channel, "guild", None), raw)
         msgs = []
         for m in raw:
             item = self.bot.to_logged(m)
+            item.author_name = names.get(m.author.id, item.author_name)
             if m.id in known and "[画像の内容]" not in item.content:
                 item.content = (item.content + "\n[画像の内容]\n" + known[m.id]).strip()
             msgs.append(item)

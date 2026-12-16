@@ -56,3 +56,25 @@ class ChannelLines(unittest.TestCase):
         self.assertGreaterEqual(cap, 700)
         self.assertEqual(tools.fit_chars([3000], 14000, 700, 4000), 4000)
         self.assertEqual(tools.fit_chars([3000] * 300, 14000, 700, 4000), 700)  # 多すぎるときは下限まで
+
+
+class RecordNames(unittest.TestCase):
+    """記録は ID で持ち、表示名は写し。サーバーのニックネームに揃える（「あずき」ではなく「かずき」）。"""
+
+    def test_names_follow_the_person(self):
+        import time as _t
+        store = new_store(f"names-{_t.time_ns()}.db")
+        store.touch_person(1, 6538, "かずき")
+        store.add_cross(guild_id=1, user_id=6538, user_name="あずき", code="3053", record_date="2026-12-31",
+                        last_cum_date="2026-12-28", ex_date="2026-12-29")
+        store.sync_record_names()  # 起動のとき
+        self.assertEqual([r["user_name"] for r in store.list_crosses(1)], ["かずき"])
+        store.touch_person(1, 6538, "かずき改")  # 名前が変わったとき
+        self.assertEqual([r["user_name"] for r in store.list_crosses(1)], ["かずき改"])
+
+    def test_name_lookup_uses_the_people_table(self):
+        store = new_store("names-lookup.db")
+        store.touch_person(1, 6538, "かずき")
+        runner = tools.ToolRunner("", store)
+        ctx = tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし")
+        self.assertEqual(runner._resolve("かずき", ctx), (6538, "かずき"))

@@ -345,6 +345,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         self._migrate()
+        self.sync_record_names()
         self.db.commit()
         self.tz = tz
 
@@ -1101,8 +1102,27 @@ class Store:
         self.db.commit()
 
     # ---- 人物ノート ----
+    def sync_record_names(self) -> None:
+        """記録（クロス・優待・気にかけること）の表示名を、人の表示名（people）に揃える（起動のたびに行う）。
+        記録は ID で持っているので、表示名は写し。名前が変わった人や、別の名前で読んで記録した人の写しを直す。"""
+        for table in ("crosses", "benefits", "followups"):
+            self.db.execute(
+                f"UPDATE {table} SET user_name = (SELECT p.name FROM people p WHERE p.guild_id = {table}.guild_id"
+                f" AND p.user_id = {table}.user_id) WHERE EXISTS (SELECT 1 FROM people p WHERE p.guild_id = {table}.guild_id"
+                f" AND p.user_id = {table}.user_id AND p.name != {table}.user_name)"
+            )
+        self.db.commit()
+
     def touch_person(self, guild_id: int, user_id: int, name: str) -> None:
-        """表示名を記録する（ノートがまだなければ空のノートを作る）。"""
+        """表示名を記録する（ノートがまだなければ空のノートを作る）。
+
+        記録（クロス・優待・気にかけること）は ID で持ち、表示名は見せるための写しなので、名前が変わったら写しも直す。"""
+        row = self.db.execute("SELECT name FROM people WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)).fetchone()
+        if row and row["name"] == name:
+            return
+        for table in ("crosses", "benefits", "followups"):
+            self.db.execute(f"UPDATE {table} SET user_name = ? WHERE guild_id = ? AND user_id = ? AND user_name != ?",
+                            (name, guild_id, user_id, name))
         self.db.execute(
             "INSERT INTO people (guild_id, user_id, name, updated_at) VALUES (?, ?, ?, ?)"
             " ON CONFLICT(guild_id, user_id) DO UPDATE SET name = excluded.name",
