@@ -115,7 +115,6 @@ class Dashboard:
         self.commit = _git_commit()
         self.runner: web.AppRunner | None = None
         self.jwks = jwt.PyJWKClient(f"https://{cfg.team_domain}/cdn-cgi/access/certs", lifespan=3600) if cfg.team_domain else None
-        self.balance: tuple[float, Any] = (0.0, None)
         self.avatar: str | None = None  # 右上に出す、bot の持ち主の Discord のアイコン
         self.owner_name: str | None = None
         self.avatar_checked = 0.0
@@ -266,18 +265,7 @@ class Dashboard:
 
     # ---- 概要 ----
     async def deepseek_balance(self) -> Any:
-        fetched, value = self.balance
-        if time.time() - fetched < 300:
-            return value
-        try:
-            key = self.bot.deepseek.client.api_key
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
-                async with s.get("https://api.deepseek.com/user/balance", headers={"Authorization": f"Bearer {key}"}) as r:
-                    value = await r.json() if r.status == 200 else None
-        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError):
-            value = None
-        self.balance = (time.time(), value)
-        return value
+        return await self.bot.deepseek.balance()
 
     async def overview(self, request: web.Request) -> web.Response:
         applog.handler.flush_to(self.store)

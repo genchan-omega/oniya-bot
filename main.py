@@ -76,6 +76,8 @@ BURST_RETRIES = 2  # 返事を作っている間に同じ人の続きが来た�
 REPLY_MODE = os.getenv("REPLY_MODE", "auto").strip().lower()
 if REPLY_MODE not in {"mention", "auto"}:
     raise SystemExit(f"REPLY_MODE は mention か auto にしてください（今の値: {REPLY_MODE}）")
+# bot のステータスに DeepSeek の残高を出す間隔（分）。0 で出さない。残高はサーバーの誰からも見える
+BALANCE_STATUS_MIN = int(os.getenv("BALANCE_STATUS_MIN", "1"))
 TDNET_POLL_MIN = int(os.getenv("TDNET_POLL_MIN", "10"))  # TDnet の適時開示を取り込む間隔（分）。0 で取り込まない
 TDNET_HOURS = (7, 24)  # 取り込む時間帯（時）。開示はほとんどこの時間に出る
 ALERT_MAX_AGE_SEC = 3 * 3600  # これより古い開示は、新しく取り込んでも知らせない（初回の取り込みで大量に送らないため）
@@ -176,6 +178,20 @@ def format_reminder_list(rows: list, store: Store) -> list[str]:
         extra = f"〔{'、'.join(tags)}〕" if tags else ""
         lines.append(f"- {due:%H:%M} <#{r['channel_id']}> <@{r['user_id']}> {extra}{text}（#{r['id']}）")
     return lines
+
+
+def balance_status(data: dict | None) -> str | None:
+    """DeepSeek の残高（/user/balance の結果）を、bot のステータスの文にする（英語）。取れていなければ None。"""
+    infos = (data or {}).get("balance_infos") or []
+    if not infos:
+        return None
+    info = next((b for b in infos if b.get("currency") == "USD"), infos[0])
+    try:
+        total = float(info.get("total_balance") or 0)
+    except (TypeError, ValueError):
+        return None
+    money = f"${total:.2f}" if info.get("currency") == "USD" else f"{total:.2f} {info.get('currency')}"
+    return f"Balance: {money}"
 
 
 def describe_api_error(e: Exception) -> str:
@@ -316,6 +332,7 @@ class OniyaBot(discord.Client):
         self.started_at = time.time()
         self.deepseek.tools.channels = DiscordChannels(self)
         self.web: web.Dashboard | None = None
+        self.status_text: str | None = None  # 今出しているステータス（DeepSeek の残高）
         self.update_lock = asyncio.Lock()  # /update を同時に2つ動かさない
         self.restart_requested = False  # /update で更新したら、終了後に起動し直す
 
@@ -882,9 +899,24 @@ class OniyaBot(discord.Client):
         self.store.prune_logs(time.time() - APP_LOG_DAYS * 86400)
         self.store.prune_usage(int(time.time()) - USAGE_DAYS * 86400)
 
+    @tasks.loop(minutes=max(1, BALANCE_STATUS_MIN))
+    async def balance_status_loop(self) -> None:
+        """bot のステータス（プロフィールの「アクティビティ」）に DeepSeek の残高を出す。変わったときだけ更新する。"""
+        text = balance_status(await self.deepseek.balance())
+        if text and text != self.status_text:
+            await self.change_presence(activity=discord.CustomActivity(name=text))
+            self.status_text = text
+            log.info("ステータスを更新しました: %s", text)
+
+    @balance_status_loop.error
+    async def balance_status_error(self, error: BaseException) -> None:
+        log.warning("ステータスを更新できませんでした: %s", error)
+
     @scheduler.before_loop
     async def before_scheduler(self) -> None:
         await self.wait_until_ready()
+        if BALANCE_STATUS_MIN > 0 and not self.balance_status_loop.is_running():
+            self.balance_status_loop.start()
         if not self.pruner.is_running():
             self.pruner.start()
         if TDNET_POLL_MIN > 0 and not self.tdnet_poller.is_running():
@@ -1127,7 +1159,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
             f"- 知らせの送り先: {mark(flags['home'])}",
             "",
             f"サーバーの知らせの送り先: {f'<#{home_cid}>' if home_cid else '未設定（優待の期限・適時開示の知らせを送れない）'}",
-            f"画像の読み取り: {'オン' if bot.vision.enabled else 'オフ（GEMINI_API_KEY が未設定）'}",
+            f"画像の読み取り: {'オン' if bot.vision.enabled else 'オフ'}",
         ]
         if not bot.can_speak(interaction.channel):  # type: ignore[arg-type]
             lines.append("※ このチャンネルには発言する権限がないから、ここでは返事をしない。")
@@ -1203,9 +1235,10 @@ def main() -> None:
     models = [m.strip() for m in os.getenv("GEMINI_MODELS", "").split(",") if m.strip()]
     vision = Vision(
         os.getenv("GEMINI_API_KEY") or None, models or None,
-        on_usage=lambda model, i, o: store.add_usage("gemini", "vision", model, i, 0, o),
+        on_usage=lambda provider, model, i, o: store.add_usage(provider, "vision", model, i, 0, o),
+        deepseek_key=api_key, deepseek_model=deepseek.cfg.model,  # Gemini で読めなかったときだけ使う
     )
-    log.info("画像の読み取り: %s", f"オン（{vision.model}）" if vision.enabled else "オフ（GEMINI_API_KEY が未設定）")
+    log.info("画像の読み取り: %s", f"オン（{vision.model}）" if vision.enabled else "オフ")
     bot = create_bot(deepseek, store, vision)
     bot.run(token, log_handler=None)
     if bot.restart_requested:

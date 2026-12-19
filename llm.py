@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import re
 import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+import aiohttp
 from openai import APIStatusError, AsyncOpenAI
 
 import signals
@@ -31,6 +33,7 @@ LINE_MAX_CHARS = 1500  # 会話の1発言として渡す最大文字数
 ANALYZE_CHUNK_CHARS = 30000  # analyze_channel で1回に読ませる記録の文字数
 ANALYZE_CONCURRENCY = 4  # analyze_channel で同時に読ませる数
 NOTE_TARGET_CHARS = 300  # 人物ノートを縮めるときの目安（NOTES.md と同じ。上限は tools.NOTE_MAX_CHARS）
+BALANCE_CACHE_SEC = 55  # DeepSeek の残高を取り直す間隔（秒）。ステータスを1分ごとに更新するので、それより少し短くする
 ANALYZE_REDUCE_OVER = 14000  # 抜き出した結果の合計がこれを超えたら、もう1回まとめさせる
 
 
@@ -297,10 +300,26 @@ class DeepSeek:
         self.profile = profile
         self.tools = ToolRunner(api_key, store)
         self.tools.llm = self
+        self._balance: tuple[float, dict[str, Any] | None] = (0.0, None)
 
     @property
     def name(self) -> str:
         return self.profile.name
+
+    async def balance(self) -> dict[str, Any] | None:
+        """DeepSeek の残高（/user/balance の結果）。5分間は前に取った値を使う。取れなければ None。"""
+        fetched, value = self._balance
+        if time.monotonic() - fetched < BALANCE_CACHE_SEC and fetched:
+            return value
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
+                async with s.get(f"{API_BASE}/user/balance", headers={"Authorization": f"Bearer {self.client.api_key}"}) as r:
+                    value = await r.json() if r.status == 200 else None
+        except Exception as e:  # 残高が取れなくても返事は止めない
+            log.warning("DeepSeek の残高を取得できませんでした: %s", e)
+            value = None
+        self._balance = (time.monotonic(), value)
+        return value
 
     # ---- プロンプトの組み立て ----
     def system_prompt(self, ctx: ToolContext) -> str:

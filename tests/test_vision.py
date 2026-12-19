@@ -24,7 +24,7 @@ class FakeClient:
         self.asked = []
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
 
-    async def create(self, *, model, messages, max_tokens):
+    async def create(self, *, model, messages, max_tokens, **extra):
         self.asked.append((model, [m["role"] for m in messages], max_tokens))
         answer = self.answers[model].pop(0)
         if isinstance(answer, Exception):
@@ -32,11 +32,18 @@ class FakeClient:
         return answer
 
 
-def run(answers):
-    v = vision.Vision(None, models=list(answers))
-    v.client = FakeClient(answers)
+def run(answers, providers=None):
+    """answers: {モデル: [返事…]}。providers: {モデル: 会社}（省略すると全部 gemini）。"""
+    v = vision.Vision(None)
+    client = FakeClient(answers)
+    v.readers = [vision.Reader((providers or {}).get(m, "gemini"), client, m) for m in answers]
     result = asyncio.run(v.transcribe([{"type": "text", "text": vision.PROMPT}]))
-    return result, v.client.asked
+    return result, client.asked
+
+
+def status_error(code):
+    response = SimpleNamespace(status_code=code, headers={}, request=None)
+    return vision.APIStatusError("error", response=response, body=None)  # type: ignore[arg-type]
 
 
 class Transcribe(unittest.TestCase):
@@ -66,6 +73,31 @@ class Transcribe(unittest.TestCase):
         result, _ = run({"a": [reply("注文0676まで", "length"), err]})
         self.assertFalse(result.complete)
         self.assertTrue(result.text.startswith("注文0676まで"))
+
+    def test_deepseek_reads_when_gemini_cannot(self):
+        result, asked = run(
+            {"g1": [status_error(429)], "g2": [status_error(503)], "deepseek-flash": [reply("DeepSeek で読めた")]},
+            {"deepseek-flash": "deepseek"},
+        )
+        self.assertEqual(result.text, "DeepSeek で読めた")
+        self.assertEqual([m for m, _, _ in asked], ["g1", "g2", "deepseek-flash"])
+
+    def test_deepseek_not_called_when_gemini_reads(self):
+        _, asked = run({"g1": [reply("Gemini で読めた")], "deepseek-flash": [reply("使わない")]}, {"deepseek-flash": "deepseek"})
+        self.assertEqual([m for m, _, _ in asked], ["g1"])
+
+    def test_hard_gemini_error_skips_other_gemini_models(self):  # 400 など読み直しても変わらないエラー
+        _, asked = run(
+            {"g1": [status_error(400)], "g2": [reply("呼ばれない")], "deepseek-flash": [reply("DeepSeek で読めた")]},
+            {"deepseek-flash": "deepseek"},
+        )
+        self.assertEqual([m for m, _, _ in asked], ["g1", "deepseek-flash"])
+
+    def test_readers_order(self):
+        v = vision.Vision("gkey", ["g1", "g2"], deepseek_key="dkey", deepseek_model="deepseek-flash")
+        self.assertEqual([(r.provider, r.model) for r in v.readers], [("gemini", "g1"), ("gemini", "g2"), ("deepseek", "deepseek-flash")])
+        self.assertEqual(v.readers[-1].extra, {"extra_body": {"thinking": {"type": "disabled"}}})
+        self.assertTrue(vision.Vision(None, deepseek_key="dkey").enabled)  # Gemini のキーがなくても DeepSeek で読める
 
     def test_first_failure_falls_back_to_next_model(self):
         err = vision.APIConnectionError(request=None)  # type: ignore[arg-type]

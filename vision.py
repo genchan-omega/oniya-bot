@@ -1,7 +1,8 @@
-"""画像を文字にする（Gemini の OpenAI 互換 API を使う）。
+"""画像を文字にする（Gemini と DeepSeek の OpenAI 互換 API を使う）。
 
-DeepSeek の API は画像を受け取れないため、画像だけ Gemini で読み取って文章にし、
-以降は普通の発言の一部として DeepSeek に渡す。GEMINI_API_KEY がなければ何もしない。
+画像は一度だけ文章に書き起こして保存し、以降は普通の発言の一部として DeepSeek に渡す（画像のまま会話に入れると、
+返事や関数を呼ぶたびに送り直すことになり重い）。書き起こしは無料枠の Gemini で行い、Gemini で読めなかったとき
+（回数制限・混雑・障害）だけ DeepSeek（deepseek-flash は画像を読める。2026-09 から）で読む。
 """
 
 from __future__ import annotations
@@ -9,7 +10,8 @@ from __future__ import annotations
 import base64
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import aiohttp
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, OpenAIError
@@ -23,6 +25,8 @@ MAX_IMAGES = 4  # 1つの発言で読み取る画像の数
 # 既定のモデル。Flash 本体は混雑で 503 が続くことがあるため、書き起こしには十分な Flash-Lite を使う
 DEFAULT_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 REQUEST_TIMEOUT = 30.0  # 1つのモデルを待つ秒数。待っている間はチャンネルの返事も止まるため短めにする
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_TIMEOUT = 60.0  # DeepSeek は Gemini で読めなかったときの最後の手段なので、長めに待つ
 # このエラーなら次のモデルで読み直す（混雑・回数制限・モデルの廃止・サーバーの不調）
 RETRY_STATUS = {404, 429, 500, 502, 503, 504}
 # 書き起こしの最大トークン数。注文一覧のスクショ（6件など）は2000では足りず、途中で切れていた（2026-12-16）
@@ -52,33 +56,47 @@ PROMPT = (
 )
 
 
+@dataclass
+class Reader:
+    """書き起こしに使う1つのモデル。"""
+
+    provider: str  # "gemini" / "deepseek"（使用量の記録と、エラーのときに同じ会社のモデルを飛ばすのに使う）
+    client: Any
+    model: str
+    extra: dict[str, Any] = field(default_factory=dict)  # 呼び出しに足す引数
+
+
 class Vision:
     def __init__(
         self, api_key: str | None, models: list[str] | None = None,
-        on_usage: Callable[[str, int, int], None] | None = None,
+        on_usage: Callable[[str, str, int, int], None] | None = None,
+        *, deepseek_key: str | None = None, deepseek_model: str = "deepseek-flash",
     ) -> None:
-        """models は先頭から順に試す。読めなければ次のモデルで読み直す。on_usage(モデル, 入力, 出力) は使用量の記録用。"""
-        self.models = models or list(DEFAULT_MODELS)
+        """Gemini の models を先頭から順に試し、どれでも読めなければ DeepSeek で読む。
+        api_key（Gemini）がなければ DeepSeek だけで読む。on_usage(会社, モデル, 入力, 出力) は使用量の記録用。"""
         self.on_usage = on_usage
-        self.client = (
-            AsyncOpenAI(api_key=api_key, base_url=GEMINI_BASE_URL, timeout=REQUEST_TIMEOUT, max_retries=0)
-            if api_key else None
-        )
+        self.readers: list[Reader] = []
+        if api_key:
+            gemini = AsyncOpenAI(api_key=api_key, base_url=GEMINI_BASE_URL, timeout=REQUEST_TIMEOUT, max_retries=0)
+            self.readers += [Reader("gemini", gemini, m) for m in models or DEFAULT_MODELS]
+        if deepseek_key:
+            deepseek = AsyncOpenAI(api_key=deepseek_key, base_url=DEEPSEEK_BASE_URL, timeout=DEEPSEEK_TIMEOUT, max_retries=0)
+            self.readers.append(Reader("deepseek", deepseek, deepseek_model, {"extra_body": {"thinking": {"type": "disabled"}}}))
 
     @property
     def model(self) -> str:
-        return " → ".join(self.models)
+        return " → ".join(r.model for r in self.readers)
 
     @property
     def enabled(self) -> bool:
-        return self.client is not None
+        return bool(self.readers)
 
     async def describe(self, images: list[tuple[str, str]]) -> Transcript | None:
         """(URL, MIME タイプ) の画像を読み取って書き起こす。読めなければ None。
 
         出力の上限で止まったら、続きを頼んで小分けに受け取り、つなげる（MAX_PARTS 回まで）。
         それでも終わらなければ、途中までに TRUNCATED_NOTE を付けて、complete=False で返す。"""
-        if not self.client or not images:
+        if not self.readers or not images:
             return None
         parts: list[dict] = [{"type": "text", "text": PROMPT}]
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
@@ -99,54 +117,63 @@ class Vision:
         return await self.transcribe(parts)
 
     async def transcribe(self, parts: list[dict]) -> Transcript | None:
-        """読み取りの指示と画像（parts）を、モデルを順に試して書き起こす。"""
-        for model in self.models:
+        """読み取りの指示と画像（parts）を、モデルを順に試して書き起こす。
+        混雑・回数制限などは次のモデルで読み直し、読み直しても変わらないエラーなら同じ会社の残りのモデルを飛ばす。"""
+        skip: set[str] = set()
+        for n, reader in enumerate(self.readers):
+            if reader.provider in skip:
+                continue
             try:
-                got = await self._transcribe_with(model, parts)
+                got = await self._transcribe_with(reader, parts)
             except (APITimeoutError, APIConnectionError) as e:
-                log.warning("画像の読み取りに失敗しました model=%s: %s", model, type(e).__name__)
+                log.warning("画像の読み取りに失敗しました model=%s: %s", reader.model, type(e).__name__)
                 continue
             except APIStatusError as e:
-                log.warning("画像の読み取りに失敗しました model=%s status=%s: %s", model, e.status_code, _error_message(e))
-                if e.status_code in RETRY_STATUS:
-                    continue
-                return None
+                log.warning("画像の読み取りに失敗しました model=%s status=%s: %s", reader.model, e.status_code, _error_message(e))
+                if e.status_code not in RETRY_STATUS:
+                    skip.add(reader.provider)
+                continue
             except OpenAIError:
-                log.exception("画像の読み取りに失敗しました model=%s", model)
-                return None
+                log.exception("画像の読み取りに失敗しました model=%s", reader.model)
+                skip.add(reader.provider)
+                continue
+            if n and reader.provider != self.readers[0].provider:
+                log.info("%s で読めなかったので、%s で読みました", self.readers[0].provider, reader.model)
             return got
-        log.error("どのモデルでも画像を読み取れませんでした: %s", ", ".join(self.models))
+        log.error("どのモデルでも画像を読み取れませんでした: %s", self.model)
         return None
 
-    async def _transcribe_with(self, model: str, parts: list[dict]) -> Transcript | None:
+    async def _transcribe_with(self, reader: Reader, parts: list[dict]) -> Transcript | None:
         """1つのモデルで書き起こす。出力の上限で止まったら、続きを頼んで MAX_PARTS 回まで分けて受け取り、つなげる。
         1回目の呼び出しの失敗はそのまま投げる（呼ぶ側が次のモデルで読み直す）。"""
         messages: list[dict] = [{"role": "user", "content": parts}]
         text = ""
         for n in range(1, MAX_PARTS + 1):
             try:
-                res = await self.client.chat.completions.create(model=model, messages=messages, max_tokens=MAX_OUTPUT_TOKENS)
+                res = await reader.client.chat.completions.create(
+                    model=reader.model, messages=messages, max_tokens=MAX_OUTPUT_TOKENS, **reader.extra,
+                )
             except OpenAIError:
                 if not text:
                     raise
-                log.warning("書き起こしの続きを受け取れませんでした model=%s parts=%d chars=%d", model, n - 1, len(text))
+                log.warning("書き起こしの続きを受け取れませんでした model=%s parts=%d chars=%d", reader.model, n - 1, len(text))
                 return Transcript(text.rstrip() + "\n" + TRUNCATED_NOTE, complete=False)
             if self.on_usage and res.usage:
                 try:
-                    self.on_usage(model, res.usage.prompt_tokens or 0, res.usage.completion_tokens or 0)
+                    self.on_usage(reader.provider, reader.model, res.usage.prompt_tokens or 0, res.usage.completion_tokens or 0)
                 except Exception:
                     log.exception("使用量を記録できませんでした")
             text = join_parts(text, res.choices[0].message.content or "")
             if res.choices[0].finish_reason != "length":
-                log.info("画像を読み取りました model=%s images=%d parts=%d chars=%d", model, len(parts) - 1, n, len(text))
+                log.info("画像を読み取りました model=%s images=%d parts=%d chars=%d", reader.model, len(parts) - 1, n, len(text))
                 return Transcript(text.strip()) if text.strip() else None
-            log.info("書き起こしが出力の上限で止まったので、続きを頼みます model=%s part=%d chars=%d", model, n, len(text))
+            log.info("書き起こしが出力の上限で止まったので、続きを頼みます model=%s part=%d chars=%d", reader.model, n, len(text))
             messages = [
                 {"role": "user", "content": parts},
                 {"role": "assistant", "content": text},
                 {"role": "user", "content": CONTINUE_PROMPT},
             ]
-        log.warning("%d回に分けても書き起こしが終わりませんでした model=%s chars=%d", MAX_PARTS, model, len(text))
+        log.warning("%d回に分けても書き起こしが終わりませんでした model=%s chars=%d", MAX_PARTS, reader.model, len(text))
         return Transcript(text.rstrip() + "\n" + TRUNCATED_NOTE, complete=False)
 
 

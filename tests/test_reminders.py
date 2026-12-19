@@ -37,3 +37,18 @@ class ReminderList(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BalanceStatus(unittest.TestCase):
+    """bot のステータスに出す DeepSeek の残高の文（残高だけを英語で）。"""
+
+    def test_usd(self):
+        data = {"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "0.08"}]}
+        self.assertEqual(main.balance_status(data), "Balance: $0.08")
+
+    def test_other_currency(self):
+        data = {"is_available": False, "balance_infos": [{"currency": "CNY", "total_balance": "12.5"}]}
+        self.assertEqual(main.balance_status(data), "Balance: 12.50 CNY")
+
+    def test_nothing_when_not_fetched(self):
+        self.assertIsNone(main.balance_status(None))
