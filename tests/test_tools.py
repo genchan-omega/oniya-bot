@@ -99,3 +99,20 @@ class PersonNotes(unittest.TestCase):
         ctx = tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし")
         with self.assertRaises(ValueError):
             asyncio.run(runner._t_update_person_note({"note": self.NOTE}, ctx))
+
+
+class SearchAge(unittest.TestCase):
+    """検索結果の新しさ（ニュースを聞かれたとき、直近の報道を見分けるため）。"""
+
+    def test_age(self):
+        from datetime import date
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("Asia/Tokyo")
+        today = date(2026, 12, 20)
+        # API は日本の日付の0時を UTC で返す（2026-12-16T16:00:00+00:00 = 12/17）
+        self.assertEqual(tools.result_age("2026-12-16T16:00:00+00:00", today, tz), "3日前")
+        self.assertEqual(tools.result_age("2026-12-19T16:00:00+00:00", today, tz), "今日")
+        self.assertEqual(tools.result_age(None, today, tz), "")
+        self.assertEqual(tools.result_age("not a date", today, tz), "")
+        self.assertEqual(tools.result_age("2026-12-25T00:00:00+00:00", today, tz), "")

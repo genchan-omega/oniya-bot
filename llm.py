@@ -261,6 +261,18 @@ CORRECTION_NOTE = (
 )
 
 
+NEWS_NOTE = (
+    "（最後の発言は、最近の出来事（ニュース）を聞いているかもしれない。相手が具体的な出来事を知っている前提にせず、"
+    "道具の使い方の「ニュースを聞かれたら」の手順どおり、広い検索で直近の報道から確かめる）"
+)
+
+
+def asks_news(conversation: list[LoggedMessage]) -> bool:
+    """最後の発言（続けて書いた分を含む）が、最近の出来事（ニュース）を聞いているか。"""
+    burst = trailing_burst(conversation)
+    return bool(burst) and signals.asks_news([m.content for m in burst])
+
+
 def corrects_answer(conversation: list[LoggedMessage]) -> bool:
     """最後の発言（続けて書いた分を含む）が、直前の bot の答えへの指摘・訂正らしいか。"""
     burst = trailing_burst(conversation)
@@ -493,6 +505,8 @@ class DeepSeek:
         content = build_conversation(conversation, self.store, self.name)
         if correcting:
             content += "\n\n" + CORRECTION_NOTE
+        if asks_news(conversation):
+            content += "\n\n" + NEWS_NOTE
         brief = await self.market_brief(plan)
         if brief:  # 毎回変わる内容なので、キャッシュが効くよう最後に置く
             content += "\n\n" + BRIEF_NOTE + "\n" + brief

@@ -174,6 +174,27 @@ CORRECTION = Signal(
     misses=("ありがとう", "明日の日経どう？"),
 )
 
+# ---- 最近の出来事（ニュース）を聞いている ----
+ASKS_NEWS = Signal(
+    "asks_news",
+    "会社・業界・話題の最近の出来事を聞いている言い方。相手が具体的な出来事を知らなくても、"
+    "広い検索で直近の報道（事故・障害・不祥事など）を拾わせる（12/20 の「SBI系列の銀行って今どうなってんの」で、"
+    "株価と公式発表だけを調べ、SBI系の銀行アプリ停止の報道を拾えなかった）",
+    re.compile(
+        r"ニュース|速報|報道|最新(の)?(情報|話|動向|状況)|最近の(話|動き|動向|状況)|話題に?な|騒(ぎ|が|いで)|炎上|"
+        r"何(が|か)(あった|起き|起こ)|なんか(あった|起き)|今どうなって|今どう(なん|なの)|最近どう(なって|なん|なの)|"
+        r"(は|って)(今)?どうなって(る|ん|い)"
+    ),
+    hits=(
+        "SBI系列の銀行って今どうなってんの",
+        "そうじゃなくてニュース的な意味で",
+        "楽天グループで最近何かあった？",
+        "トヨタの最新情報ある？",
+        "日本郵政が騒がれてるけど何？",
+    ),
+    misses=("明日の日経どう？", "クロスのやり方教えて", "逆日歩いくらだった？", "おはよう", "予定どうなってたっけ"),
+)
+
 # ---- 報告する場の自動記録 ----
 ASKS_REMIND = Signal(
     "asks_remind",
@@ -185,7 +206,7 @@ ASKS_REMIND = Signal(
 
 SIGNALS: tuple[Signal, ...] = (
     THINK, MARKET, STOCK_CODE, SCHEDULE_ASK, SCHEDULE_CUE, RULE_ASK, RULE_CUE,
-    PROMISE_WHEN, PROMISE_DO, PROMISE_END, CLAIM_DONE, CONDITIONAL_OFFER, CORRECTION, ASKS_REMIND,
+    PROMISE_WHEN, PROMISE_DO, PROMISE_END, CLAIM_DONE, CONDITIONAL_OFFER, CORRECTION, ASKS_NEWS, ASKS_REMIND,
 )
 
 
@@ -219,6 +240,11 @@ def corrects(texts: Sequence[str]) -> bool:
     """続けて書かれた発言（texts）が、前の答えへの指摘・訂正らしい言い方を含むか。
     直前に bot の答えがあるかは呼ぶ側（llm.corrects_answer）が確かめる。"""
     return bool(CORRECTION.search(" ".join(body_of(t) for t in texts)))
+
+
+def asks_news(texts: Sequence[str]) -> bool:
+    """続けて書かれた発言（texts）が、会社・業界・話題の最近の出来事（ニュース）を聞いているか。"""
+    return bool(ASKS_NEWS.search(" ".join(body_of(t) for t in texts)))
 
 
 def asks_remind(text: str) -> bool:
