@@ -316,6 +316,23 @@ pre{white-space:pre-wrap;word-break:break-word;margin:8px 0 0;font:12.5px/1.6 ui
 .params{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:3px;font-size:12.5px}.params code{font-size:12px}.params .req{color:var(--accent2)}
 .sect{margin:22px 0 10px;font-size:13px;color:var(--muted);letter-spacing:.06em;display:flex;align-items:center;gap:8px}.sect b{color:var(--fg)}
 .anchor-nav{position:sticky;top:76px;z-index:3}
+/* データ: クロスは人ごとにまとめる */
+.chip.dim{opacity:.55}
+.xsum{margin:0 0 6px;color:var(--muted);font-size:12.5px}
+.xstock{padding:10px 12px;margin-bottom:8px;border:1px solid var(--line);border-radius:12px;background:var(--bg2)}
+.xname{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:7px}
+.xname .muted{font-size:12px;white-space:nowrap}
+.xwho{font-size:15px}
+.xlines{display:flex;flex-direction:column}
+.xline{display:grid;grid-template-columns:minmax(0,1fr) 130px 120px;gap:10px;align-items:baseline;padding:6px 0;border-top:1px solid var(--line);font-size:13px}
+.xline:first-child{border-top:0}.xco{min-width:0;overflow-wrap:anywhere}
+.xsh b,.xdate{font-variant-numeric:tabular-nums}.xsh small,.xdate small{color:var(--muted);font-size:11px}
+.xdate small{margin-left:4px;color:var(--accent);font-weight:600}.xdate.soon small{color:var(--warn)}.xdate.past small{color:var(--muted)}
+.xmemo{margin-top:7px;font-size:12.5px;color:var(--muted)}.xmemo summary{font-size:12px}
+.xmemo ul{margin:6px 0 0;padding-left:16px}.xmemo li{margin:3px 0;overflow-wrap:anywhere}.xmemo b{color:var(--fg);font-weight:600}
+.xmemo p{margin:6px 0 0;overflow-wrap:anywhere;color:var(--fg)}
+.xrem .when{width:112px;display:flex;flex-direction:column}.xrem .when b{color:var(--fg);font-weight:600}.xrem .when small{font-size:11.5px}
+.xrem .what p{margin:4px 0 0}.xrem .what .xmemo{margin-top:4px}.xrem .what .xmemo summary{font-size:13px;color:var(--fg)}
 @media (max-width:900px){
   .side{display:none}.main{margin-left:0}
   .top{padding:10px 16px;padding-top:max(10px,env(safe-area-inset-top))}.top .mini{display:flex;padding:0}.top .mini .mark{width:32px;height:32px}
@@ -333,6 +350,8 @@ pre{white-space:pre-wrap;word-break:break-word;margin:8px 0 0;font:12.5px/1.6 ui
   .tw table:not(.logs) td,.tw table:not(.logs) th{white-space:nowrap}
   .kv td,.kv th{white-space:normal!important}
   .anchor-nav{position:static;flex-wrap:wrap}
+  .xrem .when{width:84px}.xstock{padding:9px 10px}
+  .xline{grid-template-columns:minmax(0,1fr) auto;row-gap:2px}.xdate{grid-column:1 / -1;font-size:12px;color:var(--muted)}
   .tools{grid-template-columns:minmax(0,1fr)}
   .search input{min-width:0;width:100%}.search{flex:1 1 200px}
   .tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.tile{padding:14px}.tile p{display:none}
