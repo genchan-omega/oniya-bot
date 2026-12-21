@@ -21,7 +21,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -50,6 +50,9 @@ log = logging.getLogger("oniya-bot")
 
 DISCORD_MESSAGE_LIMIT = 2000
 LATE_NOTICE_SEC = 300  # これより遅れて送るリマインダーには「遅れて送った」と書く
+# 夜に1回、覚えていることの重複と食い違いを片づける時刻（時）。前の日から記憶が増えていないサーバーは何もしない
+MEMORY_TIDY_HOUR = int(os.getenv("MEMORY_TIDY_HOUR", "4")) % 24
+MEMORY_TIDY_LOOKBACK_SEC = 26 * 3600
 REPLY_STORE_CHARS = 300  # 返信先の本文として記録する最大文字数
 
 
@@ -98,6 +101,12 @@ def _hours_env(name: str, default: str) -> tuple[int, int]:
     start, end = (int(x) for x in os.getenv(name, default).split("-"))
     return start % 24, end % 24
 
+
+# 会話の返事・コマンドの返事では、本文に「@everyone」や <@…> が入っても誰にも通知しない。2026-12-21 に、
+# @everyone の使い方を説明しただけの返事で全員に通知が飛んだため（メンションはリマインドの本文で必要なときだけ）
+NO_MENTIONS = discord.AllowedMentions.none()
+# タスクの結果は、頼んだ人へのメンション（mention_user）だけ通知する。全員・ロールへは通知しない
+TASK_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True)
 
 # 「気にかけること」の声かけ。夜中（QUIET_HOURS の間）は送らず、終わりの時刻まで遅らせる
 QUIET_HOURS = _hours_env("QUIET_HOURS", "0-8")
@@ -320,6 +329,8 @@ class DiscordChannels:
 
 class OniyaBot(discord.Client):
     def __init__(self, deepseek: DeepSeek, store: Store, vision: Vision) -> None:
+        # 既定（リマインダー・定期投稿など、頼まれて送る投稿）は @everyone・ロール・人へのメンションを許す。
+        # 会話の返事とコマンドの返事は NO_MENTIONS、タスクの結果は TASK_MENTIONS で送る
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions(everyone=True, roles=True))
         self.tree = app_commands.CommandTree(self)
         self.deepseek = deepseek
@@ -329,6 +340,7 @@ class OniyaBot(discord.Client):
         self.channels: dict[int, ChannelState] = {}
         self.backfilled: set[int] = set()  # 起動後に過去の発言を読み込んだチャンネル
         self.running_tasks: set[asyncio.Task] = set()  # 実行中のタスク（schedule_task で登録した予定）
+        self.memory_tidy_day: date | None = None  # 記憶の整理をした日（1日1回にする）
         self.started_at = time.time()
         self.deepseek.tools.channels = DiscordChannels(self)
         self.web: web.Dashboard | None = None
@@ -657,11 +669,11 @@ class OniyaBot(discord.Client):
         # 考えている間に別の発言が来ていたら、どれへの返事か分かるように返信で送る。
         # 送った発言は on_message で記録される
         if getattr(channel, "last_message_id", None) == target:
-            await channel.send(chunks[0])
+            await channel.send(chunks[0], allowed_mentions=NO_MENTIONS)
         else:
-            await channel.get_partial_message(target).reply(chunks[0], mention_author=False)
+            await channel.get_partial_message(target).reply(chunks[0], mention_author=False, allowed_mentions=NO_MENTIONS)
         for chunk in chunks[1:]:
-            await channel.send(chunk)
+            await channel.send(chunk, allowed_mentions=NO_MENTIONS)
 
     async def end_conversation(self, state: ChannelState, channel_id: int) -> None:
         """会話を終え、内容を要約して記憶に残す。"""
@@ -697,10 +709,14 @@ class OniyaBot(discord.Client):
         if updated:
             log.info("人物ノートを更新しました: %s", ", ".join(names[u] for u in updated))
 
-    async def send_to(self, channel_id: int, text: str) -> None:
+    async def send_to(self, channel_id: int, text: str, *, mentions: discord.AllowedMentions | None = None) -> None:
+        """チャンネルに投稿する。mentions を省くと、bot の既定（@everyone・ロール・人を許す）で送る。"""
         channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
         for chunk in split_message(text):
-            await channel.send(chunk)  # type: ignore[union-attr]
+            if mentions is None:
+                await channel.send(chunk)  # type: ignore[union-attr]
+            else:
+                await channel.send(chunk, allowed_mentions=mentions)  # type: ignore[union-attr]
 
     # ---- 定期処理 ----
     @tasks.loop(seconds=30)
@@ -741,6 +757,13 @@ class OniyaBot(discord.Client):
         # 気にかけていたことの声かけ
         for row in self.store.due_followups(now_ts) if FOLLOWUPS_ENABLED else ():
             await self.send_followup(row, now_ts)
+        # 夜に1回、覚えていることを整理する
+        now = self.store.now()
+        if now.hour == MEMORY_TIDY_HOUR and self.memory_tidy_day != now.date():
+            self.memory_tidy_day = now.date()
+            job = asyncio.create_task(self.tidy_memories(now_ts))
+            self.running_tasks.add(job)
+            job.add_done_callback(self.running_tasks.discard)
         # 時間切れになった会話を終える
         for channel_id, state in list(self.channels.items()):
             if state.session_start is not None and not state.is_active() and not state.lock.locked():
@@ -779,11 +802,24 @@ class OniyaBot(discord.Client):
             return
         late = "\n（bot が止まっていたため遅れて実行しています）" if now_ts - row["due_at"] > LATE_NOTICE_SEC else ""
         try:
-            await self.send_to(row["channel_id"], prefix + text + late)
+            await self.send_to(row["channel_id"], prefix + text + late, mentions=TASK_MENTIONS)
         except discord.DiscordException as e:
             log.exception("タスク %s の結果を送れませんでした", row["id"])
             result = f"失敗: 結果を送信できなかった（{e}）"
         self.store.record_run(row["id"], result, now_ts)
+
+    async def tidy_memories(self, now_ts: int) -> None:
+        """前の日から記憶が増えたサーバーだけ、覚えていることの重複と食い違いを片づける。"""
+        for guild in self.guilds:
+            facts = self.store.list_memories(guild.id, "fact", 1000)
+            if not any(m["created_at"] > now_ts - MEMORY_TIDY_LOOKBACK_SEC for m in facts):
+                continue
+            try:
+                done = await self.deepseek.tidy_memories(guild.id)
+            except Exception:  # 整理できなくても記憶はそのまま残るので、ログだけ残す
+                log.exception("記憶の整理に失敗しました guild=%s", guild.id)
+                continue
+            log.info("記憶の整理 guild=%s 件数=%d 変えた=%d", guild.id, len(facts), len(done))
 
     def _quiet_until(self, now: datetime) -> datetime | None:
         """今が声をかけない時間帯なら、その終わりの日時を返す。"""
@@ -1045,7 +1081,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
 
     async def send_chunks(interaction: discord.Interaction, text: str, *, ephemeral: bool = True) -> None:
         for chunk in split_message(text):
-            await interaction.followup.send(chunk, ephemeral=ephemeral)
+            await interaction.followup.send(chunk, ephemeral=ephemeral, allowed_mentions=NO_MENTIONS)
 
     @bot.tree.command(name="quiet", description="bot をしばらく黙らせる（誰でも使える）")
     @app_commands.describe(minutes="黙る時間（分）。既定は30分")
@@ -1065,7 +1101,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
             f"{who} に言われたので、{clock} まで黙る（このサーバーでの返事をやめる。頼まれていたリマインダー・タスクの投稿は送る）。"
             "早く戻すなら /resume。",
             keep=(clock, "/resume"),
-        ))
+        ), allowed_mentions=NO_MENTIONS)
 
     @bot.tree.command(name="resume", description="/quiet で黙らせた bot をすぐに戻す（誰でも使える）")
     async def resume_command(interaction: discord.Interaction) -> None:
@@ -1076,14 +1112,14 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         log.info("/resume by %s", interaction.user)
         await interaction.followup.send(await say(
             interaction, "黙るのをやめて、また普通に話す。" if was else "今は黙っていない（いつもどおり話している）。",
-        ))
+        ), allowed_mentions=NO_MENTIONS)
 
     @bot.tree.command(name="reminders", description="登録されているリマインダー・定期投稿・タスクの一覧（誰でも使える）")
     async def reminders_command(interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         rows = store.upcoming_reminders(interaction.guild_id or 0)
         if not rows:
-            await interaction.followup.send(await say(interaction, "登録されているリマインドは今はない。"), ephemeral=True)
+            await interaction.followup.send(await say(interaction, "登録されているリマインドは今はない。"), ephemeral=True, allowed_mentions=NO_MENTIONS)
             return
         lines = [
             await say(interaction, f"登録されているリマインドを、近い順に見せる（{len(rows)}件）。", keep=(f"{len(rows)}件",)),
@@ -1103,7 +1139,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         if state:
             async with state.lock:
                 await bot.end_conversation(state, interaction.channel_id or 0)
-        await interaction.followup.send(await say(interaction, "このチャンネルでの会話をいったん終えた。"))
+        await interaction.followup.send(await say(interaction, "このチャンネルでの会話をいったん終えた。"), allowed_mentions=NO_MENTIONS)
 
     @bot.tree.command(name="memory", description="このサーバーで bot が覚えていることを表示する（持ち主のみ）")
     async def memory_command(interaction: discord.Interaction) -> None:
@@ -1200,7 +1236,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
             return
         await interaction.response.defer(ephemeral=True)
         if bot.update_lock.locked():
-            await interaction.followup.send(await say(interaction, "いま更新している最中なので、終わるまで待ってほしい。"), ephemeral=True)
+            await interaction.followup.send(await say(interaction, "いま更新している最中なので、終わるまで待ってほしい。"), ephemeral=True, allowed_mentions=NO_MENTIONS)
             return
         async with bot.update_lock:
             result = await updater.update()

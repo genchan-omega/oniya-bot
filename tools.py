@@ -424,7 +424,13 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "remember",
         "後の会話でも使う、サーバー全体に関わる情報を長期の記憶に保存する（決まったこと、内輪のルール、恒例の行事など）。"
         "特定の人についての情報は update_person_note を使う。",
-        {"content": {"type": "string", "description": "保存する内容（1〜2文）"}},
+        {
+            "content": {"type": "string", "description": "保存する内容（1〜2文）"},
+            "replaces": {
+                "type": "array", "items": {"type": "integer"},
+                "description": "この内容で置き換える、前の記憶の id（直す・言い換える・食い違う・同じ件のもの）。保存すると、それらは消える",
+            },
+        },
         ["content"],
     ),
     _fn(
@@ -1013,7 +1019,15 @@ class ToolRunner:
         content = str(a["content"]).strip()
         if not content:
             raise ValueError("内容が空です")
-        return {"ok": True, "id": self.store.add_memory(ctx.guild_id, "fact", content, ctx.user_id)}
+        old = [int(i) for i in a.get("replaces") or []]
+        for i in old:  # 先に確かめてから保存する（存在しない id で、内容だけ増えないように）
+            row = self.store.get_memory(ctx.guild_id, i)
+            if row is None or row["kind"] != "fact":
+                raise ValueError(f"id {i} の記憶はありません。システムの指示の「覚えていること」で id を確かめる")
+        mid = self.store.add_memory(ctx.guild_id, "fact", content, ctx.user_id)
+        for i in old:
+            self.store.delete_memory(ctx.guild_id, i)
+        return {"ok": True, "id": mid, "replaced": old}
 
     async def _t_forget(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         return {"ok": self.store.delete_memory(ctx.guild_id, int(a["id"]))}

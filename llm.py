@@ -11,6 +11,7 @@ import time
 import re
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 import aiohttp
@@ -370,6 +371,9 @@ class DeepSeek:
             parts.append(skill_list)
         return "\n\n".join(parts)
 
+    def memory_day(self, m: Any) -> str:
+        return f"{datetime.fromtimestamp(m['created_at'], self.store.tz):%Y-%m-%d %H:%M}"
+
     def server_prompt(self, ctx: ToolContext) -> str | None:
         """3. このサーバーの決まりと共有メモリ（変わりやすいものほど後ろ）。何もなければ None。"""
         parts = []
@@ -378,7 +382,10 @@ class DeepSeek:
             parts.append(f"# このサーバーでの追加の指定（人格より優先する）\n{style}")
         facts = self.store.list_memories(ctx.guild_id, "fact", self.cfg.fact_limit)
         if facts:
-            parts.append("# 覚えていること（[id] 内容）\n" + "\n".join(f"[{m['id']}] {m['content']}" for m in facts))
+            parts.append(
+                "# 覚えていること（[id] 保存した日時 内容。食い違うときは、保存した日時の新しい方に従う）\n"
+                + "\n".join(f"[{m['id']}] {self.memory_day(m)} {m['content']}" for m in facts)
+            )
         # 人物ノートは、会話に出ている人の分だけ渡す。ID の順に並べ、会話中に並びが変わらないようにする
         ids = sorted({*ctx.participants.values(), ctx.user_id})
         notes = [r for r in self.store.get_people(ctx.guild_id, ids) if r["note"]]
@@ -637,15 +644,16 @@ class DeepSeek:
         return None if not text or text.startswith("なし") else text
 
     async def _plain(
-        self, system: list[str], user: str, *, max_tokens: int, json_mode: bool = False, kind: str = "other"
+        self, system: list[str], user: str, *, max_tokens: int, json_mode: bool = False, kind: str = "other",
+        think: bool = False,
     ) -> str:
-        """関数も thinking も使わない、短い生成。system は先頭から順にシステムの指示として送る。"""
+        """関数を使わない、短い生成（think=True のときだけ thinking を使う）。system は先頭から順にシステムの指示として送る。"""
         kwargs: dict[str, Any] = {"response_format": {"type": "json_object"}} if json_mode else {}
         res = await self.client.chat.completions.create(
             model=self.cfg.model,
             messages=[*({"role": "system", "content": t} for t in system), {"role": "user", "content": user}],
             max_tokens=max_tokens,
-            extra_body={"thinking": {"type": "disabled"}},
+            extra_body={"thinking": {"type": "enabled" if think else "disabled"}},
             **kwargs,
         )
         self._record(kind, res)
@@ -716,6 +724,59 @@ class DeepSeek:
         )
         text = strip_tool_markup(await self._plain(system, user, max_tokens=300, kind="checkin"))
         return None if not text or text.startswith("なし") else text
+
+    # ---- 記憶の整理（夜に1回） ----
+    async def tidy_memories(self, guild_id: int) -> list[str]:
+        """覚えていることの重複と食い違いを片づける（食い違いは保存した日の新しい方を正とする）。変えた内容を返す。"""
+        facts = self.store.list_memories(guild_id, "fact", 1000)
+        if len(facts) < 2:
+            return []
+        by_id = {int(m["id"]): m for m in facts}
+        listing = "\n".join(f"[{m['id']}] {self.memory_day(m)} {m['content']}" for m in facts)
+        raw = await self._plain(
+            [load(PROMPTS_DIR / "MEMORY_TIDY.md")], f"# 覚えていること（古い順）\n{listing}",
+            # 1日1回なので thinking を使う（なしでは、食い違う組の片方しか見つけない・新しい方を消すことがあった）
+            max_tokens=8000, json_mode=True, kind="memory_tidy", think=True,
+        )
+        try:
+            plan = json.loads(raw or "{}")
+            merges = [(sorted({int(i) for i in g["ids"]}), str(g["content"]).strip()) for g in plan.get("merge") or []]
+            deletes = [(int(d["id"]), int(d["by"])) for d in plan.get("delete") or []]
+        except (json.JSONDecodeError, TypeError, ValueError, KeyError, AttributeError):
+            log.warning("記憶の整理の出力を読めませんでした: %r", (raw or "")[:200])
+            return []
+        touched = [i for ids, _ in merges for i in ids] + [i for i, _ in deletes]
+        order = {i: (int(by_id[i]["created_at"]), i) for i in by_id}  # 新しさ（保存した日時、同じなら id）
+        problem = None
+        if any(i not in by_id for i in touched + [b for _, b in deletes]):
+            problem = "知らない id がある"
+        elif len(touched) != len(set(touched)):
+            problem = "同じ id を2回使っている"
+        elif any(len(ids) < 2 or not text or len(text) > 400 for ids, text in merges):
+            problem = "まとめ方がおかしい（1件だけ・空・長すぎる）"
+        elif len(touched) - len(merges) > max(3, len(facts) // 2):
+            problem = "消す数が多すぎる"
+        elif any(b in dict(deletes) or order[b] <= order[i] for i, b in deletes):
+            # 置き換える方がまとめに入るのはよい（まとめた記憶に中身が残る）。消える・古いのはだめ
+            problem = "新しい方を消そうとしている（置き換える記憶が、消す記憶より新しくない・それ自体も消える）"
+        if problem:
+            log.warning("記憶の整理を取りやめました（%s）: %r", problem, (raw or "")[:300])
+            return []
+        done: list[str] = []
+        for ids, text in merges:
+            newest = max(int(by_id[i]["created_at"]) for i in ids)
+            mid = self.store.add_memory(guild_id, "fact", text, None, created_at=newest)
+            for i in ids:
+                self.store.delete_memory(guild_id, i)
+            done.append(f"まとめた {ids} → [{mid}] {text}（元: " + " / ".join(by_id[i]["content"] for i in ids) + "）")
+        for i, b in deletes:
+            self.store.delete_memory(guild_id, i)
+            done.append(f"消した [{i}] {by_id[i]['content']}（[{b}] が新しい）")
+        for line in done:
+            log.info("記憶の整理: %s", line)
+        if done:
+            log.info("記憶の整理の理由: %s", " / ".join(str(r) for r in plan.get("reasons") or []))
+        return done
 
     # ---- スラッシュコマンドの返事 ----
     async def say(self, ctx: ToolContext, what: str, *, keep: tuple[str, ...] = ()) -> str:
@@ -825,7 +886,7 @@ class DeepSeek:
         if newer:
             later = (
                 "# 予定を登録した後に決まったこと（下の「実行する予定」と食い違うところは、こちらに従う）\n"
-                + "\n".join(f"- {m['content']}" for m in newer) + "\n\n"
+                + "\n".join(f"- [{m['id']}] {self.memory_day(m)} {m['content']}" for m in newer) + "\n\n"
             )
         messages.append({
             "role": "user",
