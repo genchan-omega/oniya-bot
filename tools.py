@@ -36,6 +36,11 @@ BENEFIT_REMIND_DAYS = (14, 3)  # 優待の有効期限の何日前にリマイ�
 BENEFIT_REMIND_HOUR = 9
 CROSS_REMIND_HOUR = 8  # 権利付最終日・権利落ち日のリマインドの時刻（寄り付き前）
 CROSS_OVERDUE_DAYS = 60  # 権利落ち日をこの日数以内に過ぎた open のクロスは、現渡しの確認を1回リマインドする
+# 「気にかけること」の声かけ（後から bot が本人に「どうだった？」と聞く）を使うか。2026-12-21 に持ち主の判断で止めた
+# （リマインダーの文の「25日」を数えずに「明日の判定」と書くなど、確かめずに書く一言が誤りのもとになったため）。
+# False の間は、関数の一覧から声かけの関数と follow_up を外し、自動の登録・送信・/checkin も行わない
+FOLLOWUPS_ENABLED = False
+FOLLOWUP_TOOL_NAMES = {"add_followup", "list_followups", "cancel_followup", "set_followups_for_me"}
 FOLLOWUP_AFTER_REMINDER_MIN = 180  # リマインダーを送ってから「ちゃんとやったか」を聞くまでの分数
 FOLLOWUP_AFTER_EVENT_MIN = 120  # 終了時刻のない予定で、開始から「どうだった」を聞くまでの分数
 NOTE_MAX_CHARS = 400  # 人物ノートの最大文字数
@@ -638,6 +643,10 @@ TOOL_DEFS: list[dict[str, Any]] = [
         ["sql"],
     ),
 ]
+if not FOLLOWUPS_ENABLED:
+    TOOL_DEFS = [t for t in TOOL_DEFS if t["function"]["name"] not in FOLLOWUP_TOOL_NAMES]
+    for _t in TOOL_DEFS:
+        _t["function"]["parameters"]["properties"].pop("follow_up", None)
 
 
 class ToolRunner:
@@ -781,7 +790,7 @@ class ToolRunner:
         )
         out: dict[str, Any] = {"ok": True, "id": rid, "when": self._when_text(due)}
         ctx.scheduled.append(f"リマインダー {self.store.fmt(due)}（#{rid}）")
-        if a.get("follow_up", True):
+        if FOLLOWUPS_ENABLED and a.get("follow_up", True):
             self.store.add_followup(
                 guild_id=ctx.guild_id, channel_id=ctx.channel_id, user_id=ctx.user_id, user_name=ctx.user_name,
                 topic=a["text"], check_at=due + FOLLOWUP_AFTER_REMINDER_MIN * 60,
@@ -907,7 +916,7 @@ class ToolRunner:
             start_at=start, end_at=end, location=a.get("location"), notes=a.get("notes"),
             notify_before_min=int(notify) if notify is not None else None,
         )
-        if a.get("follow_up", True):
+        if FOLLOWUPS_ENABLED and a.get("follow_up", True):
             self.store.add_followup(
                 guild_id=ctx.guild_id, channel_id=ctx.channel_id, user_id=ctx.user_id, user_name=ctx.user_name,
                 topic=a["title"], check_at=end if end else start + FOLLOWUP_AFTER_EVENT_MIN * 60,

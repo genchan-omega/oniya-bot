@@ -36,7 +36,7 @@ from llm import BURST_GAP, DeepSeek, LLMConfig, Plan, history_window
 from prompts import load_profile
 from store import WEEKDAYS_JA, LoggedMessage, Rule, Store
 from market import ALERT_TAGS, normalize_code
-from tools import ToolContext, schedule_benefit_reminders
+from tools import FOLLOWUPS_ENABLED, ToolContext, schedule_benefit_reminders
 from vision import IMAGE_TYPES, Vision
 import applog
 import signals
@@ -739,7 +739,7 @@ class OniyaBot(discord.Client):
                 log.exception("予定 %s の通知を送れませんでした", ev["id"])
             self.store.mark_event_notified(ev["id"])
         # 気にかけていたことの声かけ
-        for row in self.store.due_followups(now_ts):
+        for row in self.store.due_followups(now_ts) if FOLLOWUPS_ENABLED else ():
             await self.send_followup(row, now_ts)
         # 時間切れになった会話を終える
         for channel_id, state in list(self.channels.items()):
@@ -1188,6 +1188,9 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         ] + ([f"[{f['id']}] {f['when']} {f['who']}: {f['topic']}" for f in items] or ["（なし）"])
         lines += ["", "声をかけてほしくない人は「そういうのいらない」と言ってくれればいい。"]
         await send_chunks(interaction, "\n".join(lines))
+
+    if not FOLLOWUPS_ENABLED:  # 声かけを止めている間は /checkin も出さない（起動時の同期で Discord からも消える）
+        bot.tree.remove_command("checkin")
 
     @bot.tree.command(name="update", description="GitHub の最新のコードに更新して、bot を再起動する（持ち主のみ）")
     @app_commands.describe(restart="最新のときも再起動する")

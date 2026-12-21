@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from datetime import timedelta
 
 from tests.support import new_store
 
@@ -116,3 +117,25 @@ class SearchAge(unittest.TestCase):
         self.assertEqual(tools.result_age(None, today, tz), "")
         self.assertEqual(tools.result_age("not a date", today, tz), "")
         self.assertEqual(tools.result_age("2026-12-25T00:00:00+00:00", today, tz), "")
+
+
+@unittest.skipIf(tools.FOLLOWUPS_ENABLED, "声かけを使う設定のときは対象外")
+class FollowupsOff(unittest.TestCase):
+    """声かけを止めている間は、関数にも出さず、リマインダーからも作らない（2026-12-21 に持ち主の判断で停止）。"""
+
+    def test_no_followup_tools_or_params(self):
+        names = {t["function"]["name"] for t in tools.TOOL_DEFS}
+        self.assertFalse(names & tools.FOLLOWUP_TOOL_NAMES)
+        for t in tools.TOOL_DEFS:
+            self.assertNotIn("follow_up", t["function"]["parameters"]["properties"], t["function"]["name"])
+
+    def test_reminder_makes_no_followup(self):
+        store = new_store("followups_off.db")
+        runner = tools.ToolRunner("", store)
+        ctx = tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし")
+        due = store.now().replace(second=0, microsecond=0) + timedelta(days=2)
+        a = {"when": f"{due:%Y-%m-%dT%H:%M}", "date_basis": f"{due:%Y/%m/%d}({'月火水木金土日'[due.weekday()]}) {due:%H:%M}",
+             "text": "レポートを出す", "follow_up": True}
+        out = asyncio.run(runner._t_create_reminder(a, ctx))
+        self.assertTrue(out["ok"])
+        self.assertEqual(store.list_followups(1), [])
