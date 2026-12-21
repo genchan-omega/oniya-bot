@@ -1,6 +1,7 @@
 """関数（tools.py）の守り: 他のチャンネルを読んだ後に about を省いた記録は止める。"""
 
 import asyncio
+import json
 import unittest
 from datetime import timedelta
 
@@ -139,3 +140,48 @@ class FollowupsOff(unittest.TestCase):
         out = asyncio.run(runner._t_create_reminder(a, ctx))
         self.assertTrue(out["ok"])
         self.assertEqual(store.list_followups(1), [])
+
+
+class TaskCross(unittest.TestCase):
+    """タスク（報告チャンネルの見回り）でも、クロスを記録・変更できる。変えたものは必ず投稿に載り、リマインドは入れない。"""
+
+    def setUp(self):
+        self.store = new_store("task_cross.db")
+        self.runner = tools.ToolRunner("", self.store)
+
+        async def no_data(code):  # 銘柄データはネットに取りに行かない
+            raise RuntimeError("offline")
+
+        self.runner.market.stock = no_data
+        self.ctx = tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし", in_task=True)
+
+    def call(self, name, **a):
+        return json.loads(asyncio.run(self.runner.run(name, json.dumps(a), self.ctx)))
+
+    def test_records_and_closes_without_reminders(self):
+        out = self.call("add_cross", code="4755", record_date="2027-12-31", short_type="一般", shares=100)
+        self.assertTrue(out.get("ok"), out)
+        self.assertEqual(out["reminders"], [])
+        cid = out["cross"]["id"]
+        out = self.call("update_cross", id=cid, status="closed")
+        self.assertTrue(out.get("ok"), out)
+        self.assertEqual(out["reminders"], [])
+        self.assertEqual(self.store.get_cross(1, cid)["status"], "closed")
+        self.assertEqual(len(self.ctx.cross_changes), 2)
+        self.assertIn("記録: 〈たけし〉4755 100株・一般 → 建てた", self.ctx.cross_changes[0])
+        self.assertIn("→ 現渡し済み", self.ctx.cross_changes[1])
+        self.assertIn("変えた項目: 状態", self.ctx.cross_changes[1])
+
+    def test_same_cross_again_changes_nothing_and_notes_nothing(self):
+        self.call("add_cross", code="4755", record_date="2027-12-31", short_type="一般")
+        out = self.call("add_cross", code="4755", record_date="2027-12-31")
+        self.assertTrue(out.get("already_recorded"), out)
+        self.assertEqual(len(self.ctx.cross_changes), 1)
+
+    def test_changes_always_appear_in_post(self):
+        changes = ["記録: 〈たけし〉楽天グループ(4755) 100株・一般 → 建てた（#3）"]
+        post = tools.cross_changes_note("〈たけし〉\n- ✅ 楽天グループ(4755) 100株・一般", changes)
+        self.assertTrue(post.endswith("- " + changes[0]))
+        self.assertIn("違っていたら", post)
+        self.assertEqual(tools.cross_changes_note("本文", []), "本文")
+        self.assertIn(changes[0], tools.cross_changes_note("", changes))  # 「なし」と答えても変えたものは投稿する

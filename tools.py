@@ -54,6 +54,11 @@ TASK_TOOL_NAMES = {
     "get_stock_quote", "get_market_overview",
     "get_stock_info", "get_gyakuhibu_history", "estimate_gyakuhibu", "get_rights_calendar",
     "list_disclosures", "read_disclosure", "list_watchlist", "list_benefits", "list_crosses", "query_db",
+    # 報告チャンネルの見回り（cross-status）で、建てたクロスを記録し、現渡しの報告があれば閉じる。2026-12-21 に、
+    # 楽天(4755)のクロスを見つけても「記録する手段がない」と記録できなかったため加えた。読み間違いは人が投稿を見て
+    # 会話で直す前提なので、記録・変更したものは必ず投稿に書く（ToolContext.cross_changes と cross_changes_note）。
+    # タスクの中では、頼まれていないリマインドは入れない
+    "add_cross", "update_cross",
 }
 TASK_REGISTER_TOOLS = {"create_reminder", "add_followup"}
 # 書き込む関数。成功したら ToolContext.recorded を立てる（「保存した・記録した」と書いても事実なので、約束の見落としとは扱わない）
@@ -119,6 +124,8 @@ class ToolContext:
     # read_channel / analyze_channel などで読んだ発言の書き手（本人と bot を除く）。
     # 読んだ人の分の記録で about を書き忘れると話している本人の記録になってしまうので、そのときは止める
     read_authors: set[str] = field(default_factory=set)
+    # この実行で記録・変更した優待クロス（1件1行）。タスクでは投稿の最後に必ず書き添える
+    cross_changes: list[str] = field(default_factory=list)
 
 
 def _fn(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -1222,6 +1229,18 @@ class ToolRunner:
         return {"ok": True, "result": skills.delete(str(a["name"]))}
 
     # ---- 優待クロス ----
+    def _note_cross(self, ctx: ToolContext, cid: int, verb: str, fields: dict[str, Any]) -> None:
+        """記録・変更したクロスを ctx.cross_changes に1行で残す（タスクの投稿に書き添えるため）。"""
+        r = self.store.get_cross(ctx.guild_id, cid)
+        if r is None:
+            return
+        name = f"{r['company']}({r['code']})" if r["company"] else r["code"]
+        shares = f" {r['shares']}株" if r["shares"] else ""
+        changed = "・".join(CROSS_FIELD_NAMES.get(k, k) for k in fields if k in CROSS_FIELD_NAMES)
+        line = (f"{verb}: 〈{r['user_name']}〉{name}{shares}・{r['short_type'] or '不明'}"
+                f" → {CROSS_STATUS_NAMES.get(r['status'], r['status'])}（#{cid}）" + (f" 変えた項目: {changed}" if changed else ""))
+        ctx.cross_changes.append(line)
+
     def _cross_view(self, r: Any) -> dict[str, Any]:
         keys = ("id", "user_name", "code", "company", "shares", "broker", "short_type", "record_date",
                 "last_cum_date", "ex_date", "status", "note")
@@ -1252,7 +1271,8 @@ class ToolRunner:
             record = _pick_record_date(months, base, past=status == "closed", year=int(a["year"]) if a.get("year") else None)
         sched = rights_schedule(record)
         shares = int(a["shares"]) if a.get("shares") else None
-        remind = a.get("remind", True) is not False
+        # タスクの中では、リマインドを入れない（人が見ていないところで頼まれていないリマインドを増やさない）
+        remind = a.get("remind", True) is not False and not ctx.in_task
         # 同じ人・同じ銘柄・同じ権利日のクロスがあれば、新しく作らず、言われた内容で更新する
         # （会話の履歴にある同じ話を何度も登録しないように）
         same = [r for r in self.store.list_crosses(ctx.guild_id, user_id=uid, code=code)
@@ -1264,6 +1284,8 @@ class ToolRunner:
             if a.get("status") and a["status"] != same[0]["status"]:
                 fields["status"] = a["status"]
             self.store.update_cross(ctx.guild_id, cid, **fields)
+            if fields:
+                self._note_cross(ctx, cid, "更新", fields)
             reminders: list[str] = []
             if "status" in fields:
                 cancel_cross_reminders(self.store, ctx.guild_id, cid)
@@ -1277,6 +1299,7 @@ class ToolRunner:
             last_cum_date=str(sched["権利付最終日"]), ex_date=str(sched["権利落ち日"]), status=status,
             note=a.get("note"), source_channel_id=ctx.channel_id,
         )
+        self._note_cross(ctx, cid, "記録", {})
         reminders = (schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
                      if remind else [])
         out = {"ok": True, "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
@@ -1311,10 +1334,12 @@ class ToolRunner:
             sched = rights_schedule(date.fromisoformat(str(a["record_date"])[:10]))
             fields.update(record_date=sched["権利確定日"], last_cum_date=sched["権利付最終日"], ex_date=sched["権利落ち日"])
         self.store.update_cross(ctx.guild_id, cid, **fields)
+        if fields:
+            self._note_cross(ctx, cid, "更新", fields)
         reminders: list[str] = []
         if "status" in fields or "record_date" in fields:
             cancel_cross_reminders(self.store, ctx.guild_id, cid)
-            if a.get("remind", True) is not False:
+            if a.get("remind", True) is not False and not ctx.in_task:
                 reminders = schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
         return {"ok": True, "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
 
@@ -1471,6 +1496,21 @@ def fit_note(note: str, limit: int = NOTE_MAX_CHARS) -> str:
         kept.insert(0, line)
         size += 1 + len(line)
     return "\n".join([head, *kept])
+
+
+CROSS_STATUS_NAMES = {"planned": "予定", "open": "建てた", "closed": "現渡し済み", "cancelled": "取りやめ"}
+CROSS_FIELD_NAMES = {"status": "状態", "shares": "株数", "broker": "証券会社", "short_type": "売りの種類",
+                     "record_date": "権利日", "note": "メモ"}
+
+
+def cross_changes_note(text: str, changes: list[str]) -> str:
+    """タスクの投稿の最後に、記録・変更したクロスの一覧を書き添える。読み間違いを人が見つけて会話で直せるように、
+    モデルが書き忘れても必ず載せる。"""
+    if not changes:
+        return text
+    lines = "\n".join(f"- {line}" for line in changes)
+    note = f"記録を変えたもの（違っていたら、ここで言ってくれれば直す）\n{lines}"
+    return f"{text}\n\n{note}" if text else note
 
 
 def result_age(stamp: Any, today: date, tz: Any) -> str:

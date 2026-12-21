@@ -21,7 +21,7 @@ import skills
 from signals import asks_rule, asks_schedule, promises_later
 from prompts import PROMPTS_DIR, Profile, load
 from store import LoggedMessage, Store
-from tools import NOTE_MAX_CHARS, TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner, fit_note
+from tools import NOTE_MAX_CHARS, TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner, cross_changes_note, fit_note
 import when as when_check
 
 log = logging.getLogger("oniya-bot.llm")
@@ -841,4 +841,7 @@ class DeepSeek:
         text, fixed = when_check.fix_weekdays(text, self.store.now().date())
         if fixed:
             log.warning("タスクの結果の中の曜日を直しました: %s", "、".join(fixed))
-        return None if text in {"", "なし", "(空の応答)"} else text
+        if text in {"", "なし", "(空の応答)"}:
+            text = ""
+        # 記録・変更したクロスは、モデルが書いたかに関わらず必ず投稿に載せる（人が見て誤りを直せるように）
+        return cross_changes_note(text, ctx.cross_changes) or None
