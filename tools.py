@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import aiohttp
 
+import mentions
 import skills
 from market import ALERT_TAGS, MarketData, normalize_code
 from market_calendar import month_end, month_end_schedule, rights_schedule
@@ -798,7 +799,7 @@ class ToolRunner:
     async def _t_create_reminder(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         due = self._checked_time(a, "when")
         rid = self.store.add_reminder(
-            guild_id=ctx.guild_id, channel_id=ctx.channel_id, user_id=ctx.user_id, text=a["text"],
+            guild_id=ctx.guild_id, channel_id=ctx.channel_id, user_id=ctx.user_id, text=mentions.unquote(a["text"]),
             due_at=due, mention_user=bool(a.get("mention_user", True)), depth=int(ctx.in_task),
         )
         out: dict[str, Any] = {"ok": True, "id": rid, "when": self._when_text(due)}
@@ -822,7 +823,7 @@ class ToolRunner:
         self._check_duplicate(a, ctx, rule)
         first = rule.next_after(self.store.now())
         rid = self.store.add_reminder(
-            guild_id=ctx.guild_id, channel_id=ctx.channel_id, user_id=ctx.user_id, text=a["text"],
+            guild_id=ctx.guild_id, channel_id=ctx.channel_id, user_id=ctx.user_id, text=mentions.unquote(a["text"]),
             due_at=int(first.timestamp()), rule=rule, mention_user=bool(a.get("mention_user", False)),
         )
         ctx.scheduled.append(f"定期投稿 {rule.describe()}、初回 {self.store.fmt(int(first.timestamp()))}（#{rid}）")
@@ -873,7 +874,7 @@ class ToolRunner:
             raise ValueError("その id の有効な予定はありません。list_reminders で確かめる")
         fields: dict[str, Any] = {}
         if a.get("text") is not None:
-            text = str(a["text"]).strip()
+            text = mentions.unquote(str(a["text"]).strip())
             if not text:
                 raise ValueError("text が空です")
             fields["text"] = text

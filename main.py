@@ -32,6 +32,7 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 from openai import APIStatusError, OpenAIError
 
+import mentions
 from llm import BURST_GAP, DeepSeek, LLMConfig, Plan, history_window
 from prompts import load_profile
 from store import WEEKDAYS_JA, LoggedMessage, Rule, Store
@@ -664,7 +665,7 @@ class OniyaBot(discord.Client):
         if self.store.muted_until(state.guild_id):
             log.info("返事を作っている間に /quiet されたため、送りません channel=%s", channel.id)
             return
-        chunks = split_message(text)
+        chunks = split_message(mentions.quote(text))  # @everyone は `…` で囲み、メンションの見た目にもしない
         # 返事をする発言がチャンネルの最新なら、どれへの返事か明らかなので返信を付けずに送る。
         # 考えている間に別の発言が来ていたら、どれへの返事か分かるように返信で送る。
         # 送った発言は on_message で記録される
@@ -709,14 +710,14 @@ class OniyaBot(discord.Client):
         if updated:
             log.info("人物ノートを更新しました: %s", ", ".join(names[u] for u in updated))
 
-    async def send_to(self, channel_id: int, text: str, *, mentions: discord.AllowedMentions | None = None) -> None:
-        """チャンネルに投稿する。mentions を省くと、bot の既定（@everyone・ロール・人を許す）で送る。"""
+    async def send_to(self, channel_id: int, text: str, *, allowed: discord.AllowedMentions | None = None) -> None:
+        """チャンネルに投稿する。allowed を省くと、bot の既定（@everyone・ロール・人を許す）で送る。"""
         channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
         for chunk in split_message(text):
-            if mentions is None:
+            if allowed is None:
                 await channel.send(chunk)  # type: ignore[union-attr]
             else:
-                await channel.send(chunk, allowed_mentions=mentions)  # type: ignore[union-attr]
+                await channel.send(chunk, allowed_mentions=allowed)  # type: ignore[union-attr]
 
     # ---- 定期処理 ----
     @tasks.loop(seconds=30)
@@ -802,7 +803,7 @@ class OniyaBot(discord.Client):
             return
         late = "\n（bot が止まっていたため遅れて実行しています）" if now_ts - row["due_at"] > LATE_NOTICE_SEC else ""
         try:
-            await self.send_to(row["channel_id"], prefix + text + late, mentions=TASK_MENTIONS)
+            await self.send_to(row["channel_id"], prefix + mentions.quote(text) + late, allowed=TASK_MENTIONS)
         except discord.DiscordException as e:
             log.exception("タスク %s の結果を送れませんでした", row["id"])
             result = f"失敗: 結果を送信できなかった（{e}）"
@@ -1065,7 +1066,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
                            user_id=interaction.user.id, user_name=name, participants={name: interaction.user.id})
 
     async def say(interaction: discord.Interaction, what: str, *, keep: tuple[str, ...] = ()) -> str:
-        return await bot.deepseek.say(command_ctx(interaction), what, keep=keep)
+        return mentions.quote(await bot.deepseek.say(command_ctx(interaction), what, keep=keep))
 
     async def owner_only(interaction: discord.Interaction) -> bool:
         """持ち主でなければ、本人にだけ見える返事で断って False を返す。"""
@@ -1080,7 +1081,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         return False
 
     async def send_chunks(interaction: discord.Interaction, text: str, *, ephemeral: bool = True) -> None:
-        for chunk in split_message(text):
+        for chunk in split_message(mentions.quote(text)):
             await interaction.followup.send(chunk, ephemeral=ephemeral, allowed_mentions=NO_MENTIONS)
 
     @bot.tree.command(name="quiet", description="bot をしばらく黙らせる（誰でも使える）")
