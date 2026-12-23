@@ -215,10 +215,18 @@ TASK_REGISTERS = Signal(
     misses=("今日の相場を3行で投稿する", "登録済みのリマインダーを一覧で投稿する", "報告する場を読み、建てたクロスを add_cross で記録する"),
 )
 
+CHECKS_CROSSES = Signal(
+    "checks_crosses",
+    "タスクの指示が、報告チャンネルのクロスの見回りか。見回りなら、現渡しの報告がまだのクロスを投稿の最後に1行で知らせる",
+    re.compile(r"cross-status|add_cross|クロス[^。\n]{0,30}(記録|洗い出)"),
+    hits=("「報告する場」チャンネルを cross-status の手順で確認する", "今日の投稿を読み、建てたクロスを記録する"),
+    misses=("クロスの権利付最終日を調べてリマインダーを登録する", "今月のクロス候補を調べて投稿する"),
+)
+
 SIGNALS: tuple[Signal, ...] = (
     THINK, MARKET, STOCK_CODE, SCHEDULE_ASK, SCHEDULE_CUE, RULE_ASK, RULE_CUE,
     PROMISE_WHEN, PROMISE_DO, PROMISE_END, CLAIM_DONE, CONDITIONAL_OFFER, CORRECTION, ASKS_NEWS, ASKS_REMIND,
-    TASK_REGISTERS,
+    TASK_REGISTERS, CHECKS_CROSSES,
 )
 
 

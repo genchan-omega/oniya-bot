@@ -3,7 +3,7 @@
 import json
 import re
 import unittest
-from unittest import mock
+from pathlib import Path
 
 import llm
 import main
@@ -65,7 +65,7 @@ class RulesTest(unittest.IsolatedAsyncioTestCase):
     def test_limits_cover_what_the_program_writes(self):
         """プログラムが付ける文が一覧にないと、守れない約束をする。"""
         limits = load(PROMPTS_DIR / "LIMITS.md")
-        source = open(main.__file__, encoding="utf-8").read()
+        source = Path(main.__file__).read_text(encoding="utf-8")
         labels = re.search(r'label = "(.+?)" if row\["rule"\] else "(.+?)"', source).groups()
         for label in labels:
             self.assertIn(f"⏰ {label}:", limits)

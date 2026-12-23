@@ -146,7 +146,7 @@ class TaskCross(unittest.TestCase):
     """タスク（報告チャンネルの見回り）でも、クロスを記録・変更できる。変えたものは必ず投稿に載り、リマインドは入れない。"""
 
     def setUp(self):
-        self.store = new_store("task_cross.db")
+        self.store = new_store(f"task_cross-{self._testMethodName}.db")
         self.runner = tools.ToolRunner("", self.store)
 
         async def no_data(code):  # 銘柄データはネットに取りに行かない

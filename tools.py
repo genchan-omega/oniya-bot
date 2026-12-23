@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
@@ -36,7 +37,8 @@ RESULT_MAX_CHARS = 16000  # 関数の結果としてモデルに渡す最大文�
 BENEFIT_REMIND_DAYS = (14, 3)  # 優待の有効期限の何日前にリマインドするか
 BENEFIT_REMIND_HOUR = 9
 CROSS_REMIND_HOUR = 8  # 権利付最終日・権利落ち日のリマインドの時刻（寄り付き前）
-CROSS_OVERDUE_DAYS = 60  # 権利落ち日をこの日数以内に過ぎた open のクロスは、現渡しの確認を1回リマインドする
+CROSS_OVERDUE_DAYS = 60  # 権利落ち日をこの日数以内に過ぎた open のクロスは、現渡しの報告がまだだと知らせる
+CROSS_ASK_AGAIN_DAYS = 7  # 見回りのタスクで「現渡しの報告がまだ」と知らせてから、もう一度知らせるまでの日数
 # 「気にかけること」の声かけ（後から bot が本人に「どうだった？」と聞く）を使うか。2026-12-21 に持ち主の判断で止めた
 # （リマインダーの文の「25日」を数えずに「明日の判定」と書くなど、確かめずに書く一言が誤りのもとになったため）。
 # False の間は、関数の一覧から声かけの関数と follow_up を外し、自動の登録・送信・/checkin も行わない
@@ -514,7 +516,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "優待クロス（現物買い＋信用売り）を記録する。「○○をクロスした」「○○を200株クロスする予定」と言われたら、"
         "誰が・どの銘柄を・いつの権利で・何株・どの証券会社でかを記録する。権利付最終日と権利落ち日は自動で計算し、"
         "予定（planned）なら権利付最終日の朝に、予定・建てた（open）なら権利落ち日の朝に現渡しのリマインドを送る。"
-        "1回の発言に複数の銘柄があれば、銘柄ごとに呼ぶ。同じ人・銘柄・権利日のクロスがすでにあれば、新しく作らずに言われた内容で更新する。",
+        "1回の発言に複数の銘柄があれば、銘柄ごとに呼ぶ。同じ人・銘柄・権利日・証券会社のクロスがすでにあれば、新しく作らずに言われた内容で更新する（証券会社が違えば別の記録になる）。",
         {
             "code": {"type": "string", "description": "銘柄コード（4桁）"},
             "month": {"type": "integer", "description": "権利月（1〜12）。省略すると invest-jp.net の優待権利日から次に来る月"},
@@ -548,12 +550,15 @@ TOOL_DEFS: list[dict[str, Any]] = [
     _fn(
         "update_cross",
         "記録した優待クロスを直す、または「現渡しした」「やめた」を記録する。id は list_crosses で確認する。"
-        "closed・cancelled にすると、残っているリマインドも止める。",
+        "closed・cancelled にすると、残っているリマインドも止める。"
+        "一部だけ現渡ししたときは、closed と一緒に shares にその株数を渡す（記録を現渡し済みと残りに分ける）。",
         {
             "id": {"type": "integer"},
             "status": {"type": "string", "enum": ["planned", "open", "closed", "cancelled"],
                        "description": "open: 建てた, closed: 現渡しした, cancelled: やめた・登録の誤り"},
-            "shares": {"type": "integer"}, "broker": {"type": "string"},
+            "shares": {"type": "integer", "description": "株数。closed と一緒に渡すと、現渡しした株数"},
+            "broker": {"type": "string"},
+            "on_date": {"type": "string", "description": "現渡しした日（YYYY-MM-DD）。省略すると今日"},
             "short_type": {"type": "string", "enum": ["一般", "制度", "不明"]},
             "record_date": {"type": "string", "description": "権利確定日（YYYY-MM-DD）。直すと権利付最終日なども計算し直す"},
             "note": {"type": "string"},
@@ -669,7 +674,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "- rights_history(code, last_cum_date, fee, max_fee, days, close_price, gap, dividend, restriction): 同上の銘柄の逆日歩の履歴\n"
         "- disclosures(id, code, company, title, url, published_at, exchange, tags): 適時開示。published_at は UNIX 時間\n"
         "- benefits(id, user_name, code, company, content, quantity, expires_on, status, note, created_at): このサーバーの取得済みの優待\n"
-        "- crosses(id, user_name, code, company, shares, broker, short_type, record_date, last_cum_date, ex_date, status, note, created_at): "
+        "- crosses(id, user_name, code, company, shares, broker, short_type, record_date, last_cum_date, ex_date, status, closed_on, note, created_at): "
         "このサーバーの優待クロス。status は planned / open / closed / cancelled\n"
         "- watchlist(user_name, code, note, created_at): このサーバーの監視リスト\n"
         "- reminders(id, text, due_at, rule, mode, active), events(...): このサーバーのリマインダーと予定",
@@ -1269,7 +1274,7 @@ class ToolRunner:
         return {"ok": True, "result": skills.delete(str(a["name"]))}
 
     # ---- 優待クロス ----
-    def _note_cross(self, ctx: ToolContext, cid: int) -> None:
+    def _note_cross(self, ctx: ToolContext, cid: int, extra: str = "") -> None:
         """記録・変更したクロスを ctx.cross_changes に残す（タスクの投稿に書き漏れていないかを確かめるため）。"""
         r = self.store.get_cross(ctx.guild_id, cid)
         if r is None:
@@ -1277,12 +1282,12 @@ class ToolRunner:
         name = f"{r['company']}({r['code']})" if r["company"] else r["code"]
         shares = f" {r['shares']}株" if r["shares"] else ""
         body = f"{name}{shares}・{r['short_type'] or '不明'}"
-        line = f"✅ {body}" if r["status"] == "open" else f"{body} → {CROSS_STATUS_NAMES.get(r['status'], r['status'])}"
+        line = f"✅ {body}" if r["status"] == "open" else f"{body} → {CROSS_STATUS_NAMES.get(r['status'], r['status'])}{extra}"
         ctx.cross_changes.append(CrossChange(r["user_name"], r["code"], r["company"] or "", line))
 
     def _cross_view(self, r: Any) -> dict[str, Any]:
         keys = ("id", "user_name", "code", "company", "shares", "broker", "short_type", "record_date",
-                "last_cum_date", "ex_date", "status", "note")
+                "last_cum_date", "ex_date", "status", "closed_on", "note")
         out = {k: r[k] for k in keys if r[k] is not None}
         if r["status"] in ("planned", "open"):
             out["days_to_last_cum"] = (date.fromisoformat(r["last_cum_date"]) - self.store.now().date()).days
@@ -1312,32 +1317,37 @@ class ToolRunner:
         shares = int(a["shares"]) if a.get("shares") else None
         # タスクの中では、リマインドを入れない（人が見ていないところで頼まれていないリマインドを増やさない）
         remind = a.get("remind", True) is not False and not ctx.in_task
-        # 同じ人・同じ銘柄・同じ権利日のクロスがあれば、新しく作らず、言われた内容で更新する
+        # 同じ人・銘柄・権利日・証券会社のクロスがあれば、新しく作らず、言われた内容で更新する
         # （会話の履歴にある同じ話を何度も登録しないように）
-        same = [r for r in self.store.list_crosses(ctx.guild_id, user_id=uid, code=code)
+        rows = [r for r in self.store.list_crosses(ctx.guild_id, user_id=uid, code=code, statuses=None)
                 if r["record_date"] == record.isoformat()]
-        if same:
-            cid = same[0]["id"]
+        done = find_cross([r for r in rows if r["status"] == "closed"], a.get("broker"), shares, strict=False)
+        same = find_cross([r for r in rows if r["status"] in ("planned", "open")], a.get("broker"), shares)
+        if same is not None:
             fields = {k: v for k, v in {"shares": shares, "broker": a.get("broker"), "short_type": a.get("short_type"),
                                          "note": a.get("note")}.items() if v}
-            if a.get("status") and a["status"] != same[0]["status"]:
-                fields["status"] = a["status"]
-            self.store.update_cross(ctx.guild_id, cid, **fields)
-            if fields:
-                self._note_cross(ctx, cid)
-            reminders: list[str] = []
-            if "status" in fields:
-                cancel_cross_reminders(self.store, ctx.guild_id, cid)
-                if remind:
-                    reminders = schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
-            return {"ok": True, "already_recorded": True, "updated": sorted(fields),
-                    "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
+            if done is not None and status != "closed":
+                fields.pop("shares", None)  # 一部を現渡しした後に、建てたときの投稿を読み直しても、残りの株数を戻さない
+            # 前に進むだけ（予定 → 建てた → 現渡し済み）。古い投稿を読み直して戻さない。戻すのは update_cross
+            if CROSS_ORDER[status] > CROSS_ORDER[same["status"]] and a.get("status"):
+                fields["status"] = status
+            return {**self._change_cross(ctx, same, fields, remind=remind, on_date=a.get("on_date")), "already_recorded": True}
+        # 終わった記録があるのに、同じクロスをもう一度作らない（現渡しの後に建てたときの投稿を読み直すと、クロス中として復活していた）
+        reading = ctx.in_task or bool(ctx.read_authors)  # 過去の投稿を読んで記録しているか
+        if done is None and reading:
+            done = find_cross([r for r in rows if r["status"] == "cancelled"], a.get("broker"), shares, strict=False)
+        if done is not None:
+            return {"ok": True, "already_recorded": True, "updated": [], "cross": self._cross_view(done), "reminders": [],
+                    "note": f"{CROSS_STATUS_NAMES[done['status']]}として記録済みなので、何も変えていない。"
+                            "本人がもう一度建てた・まだ現渡ししていないと言っているときだけ、update_cross で status を open に戻す"}
         cid = self.store.add_cross(
             guild_id=ctx.guild_id, user_id=uid, user_name=name, code=code, company=company,
             shares=shares, broker=a.get("broker"), short_type=a.get("short_type"), record_date=record.isoformat(),
             last_cum_date=str(sched["権利付最終日"]), ex_date=str(sched["権利落ち日"]), status=status,
             note=a.get("note"), source_channel_id=ctx.channel_id,
         )
+        if status == "closed":
+            self.store.update_cross(ctx.guild_id, cid, closed_on=base.isoformat())
         self._note_cross(ctx, cid)
         reminders = (schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
                      if remind else [])
@@ -1364,7 +1374,8 @@ class ToolRunner:
 
     async def _t_update_cross(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         cid = int(a["id"])
-        if self.store.get_cross(ctx.guild_id, cid) is None:
+        row = self.store.get_cross(ctx.guild_id, cid)
+        if row is None:
             raise ValueError(f"id {cid} のクロスはありません")
         fields: dict[str, Any] = {k: a[k] for k in ("status", "broker", "short_type", "note") if k in a}
         if a.get("shares"):
@@ -1372,15 +1383,56 @@ class ToolRunner:
         if a.get("record_date"):
             sched = rights_schedule(date.fromisoformat(str(a["record_date"])[:10]))
             fields.update(record_date=sched["権利確定日"], last_cum_date=sched["権利付最終日"], ex_date=sched["権利落ち日"])
-        self.store.update_cross(ctx.guild_id, cid, **fields)
+        remind = a.get("remind", True) is not False and not ctx.in_task
+        return self._change_cross(ctx, row, fields, remind=remind, on_date=a.get("on_date"))
+
+    def _change_cross(self, ctx: ToolContext, row: Any, fields: dict[str, Any], *, remind: bool, on_date: Any) -> dict[str, Any]:
+        """記録したクロスを書き換える。一部の株数だけの現渡しなら、現渡し済みの分を別の記録に分ける。"""
+        gid, cid = ctx.guild_id, row["id"]
+        fields = {k: v for k, v in fields.items() if v != row[k]}  # 同じ内容なら、変えたことにしない
+        closing = fields.get("status") == "closed"
+        day = str(on_date)[:10] if on_date else self.store.now().date().isoformat()
+        part = fields.get("shares") if closing else None
+        if part and row["shares"] and part < row["shares"]:
+            return self._close_part(ctx, row, part, date.fromisoformat(day).isoformat())
+        if closing:
+            fields["closed_on"] = date.fromisoformat(day).isoformat()
+        elif "status" in fields:
+            fields["closed_on"] = None
+        self.store.update_cross(gid, cid, **fields)
         if fields:
             self._note_cross(ctx, cid)
         reminders: list[str] = []
         if "status" in fields or "record_date" in fields:
-            cancel_cross_reminders(self.store, ctx.guild_id, cid)
-            if a.get("remind", True) is not False and not ctx.in_task:
-                reminders = schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
-        return {"ok": True, "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
+            cancel_cross_reminders(self.store, gid, cid)
+            if remind:
+                reminders = schedule_cross_reminders(self.store, gid, cid, fallback_channel=ctx.channel_id)
+        return {"ok": True, "updated": sorted(fields), "cross": self._cross_view(self.store.get_cross(gid, cid)), "reminders": reminders}
+
+    def _close_part(self, ctx: ToolContext, row: Any, part: int, day: str) -> dict[str, Any]:
+        """row のうち part 株だけを現渡し済みにする。残りは元の記録に残す。"""
+        gid, cid = ctx.guild_id, row["id"]
+        if ctx.in_task or ctx.read_authors:
+            # 過去の投稿を読んでいるときは、報告されたときに記録した分をもう一度引かない
+            for r in self.store.list_crosses(gid, user_id=row["user_id"], code=row["code"], statuses=("closed",)):
+                if (r["record_date"], r["closed_on"], r["shares"]) == (row["record_date"], day, part) and same_broker(r["broker"], row["broker"]):
+                    return {"ok": True, "already_recorded": True, "updated": [], "cross": self._cross_view(r), "reminders": [],
+                            "note": "この現渡しは記録済みなので、何も変えていない"}
+        rest = row["shares"] - part
+        closed = self.store.add_cross(
+            guild_id=gid, status="closed", shares=part, source_channel_id=ctx.channel_id,
+            **{k: row[k] for k in ("user_id", "user_name", "code", "company", "broker", "short_type", "record_date",
+                                   "last_cum_date", "ex_date", "note")},
+        )
+        self.store.update_cross(gid, closed, closed_on=day)
+        self.store.update_cross(gid, cid, shares=rest)
+        self._note_cross(ctx, closed, f"（残り{rest}株）")
+        reminders: list[str] = []
+        if row["reminder_ids"]:  # リマインドの文に株数が入っているので、残りの株数で入れ直す
+            cancel_cross_reminders(self.store, gid, cid)
+            reminders = schedule_cross_reminders(self.store, gid, cid, fallback_channel=ctx.channel_id)
+        return {"ok": True, "updated": ["shares", "status"], "cross": self._cross_view(self.store.get_cross(gid, closed)),
+                "remaining": self._cross_view(self.store.get_cross(gid, cid)), "reminders": reminders}
 
     # ---- 株のデータ ----
     async def _t_get_stock_quote(self, a: dict[str, Any], ctx: ToolContext) -> Any:
@@ -1538,6 +1590,50 @@ def fit_note(note: str, limit: int = NOTE_MAX_CHARS) -> str:
 
 
 CROSS_STATUS_NAMES = {"planned": "予定", "open": "建てた", "closed": "現渡し済み", "cancelled": "取りやめ"}
+CROSS_ORDER = {"planned": 0, "open": 1, "closed": 2}
+BROKER_ALIASES = {"gmoクリック": "gmo", "auカブコム": "カブコム", "三菱ufjeスマート": "カブコム", "smbc日興": "日興"}
+
+
+def broker_key(name: Any) -> str:
+    """証券会社の名前の揺れ（「SBI」「SBI証券」）をそろえる。書かれていなければ空。"""
+    key = re.sub(r"\s|証券|株式会社", "", unicodedata.normalize("NFKC", str(name or "")).lower())
+    return BROKER_ALIASES.get(key, key)
+
+
+def same_broker(a: Any, b: Any) -> bool:
+    """同じ証券会社とみなせるか。どちらかが分からなければ、違うとは言えないので True。"""
+    x, y = broker_key(a), broker_key(b)
+    return not x or not y or x == y
+
+
+def find_cross(rows: list[Any], broker: Any, shares: int | None, *, strict: bool = True) -> Any | None:
+    """rows（同じ人・銘柄・権利日のクロス）から、言われた証券会社・株数に当たる1件を選ぶ。なければ None。
+    証券会社が分からず、どれのことか決められないときは ValueError（strict=False なら先頭を返す）。"""
+    exact = [r for r in rows if broker_key(broker) and broker_key(r["broker"]) == broker_key(broker)]
+    pool = exact or [r for r in rows if same_broker(r["broker"], broker)]
+    hit = [r for r in pool if shares and r["shares"] == shares]
+    if strict and len(hit) != 1 and len({broker_key(r["broker"]) for r in pool}) > 1:
+        raise ValueError("同じ銘柄を複数の証券会社で建てている（" + "、".join(f"id {r['id']}: {r['broker'] or '不明'} {r['shares'] or '?'}株" for r in pool)
+                         + "）。どれのことか本人に確かめ、broker を指定する")
+    return next(iter(hit or pool), None)
+
+
+def overdue_line(store: Store, guild_id: int) -> str:
+    """権利落ち日を過ぎたのに現渡しの報告がないクロスを、1行で知らせる文。なければ空。
+    書いたものは知らせた日を残し、CROSS_ASK_AGAIN_DAYS 日たつまでは繰り返さない。"""
+    today = store.now().date()
+    people: dict[str, list[str]] = {}
+    for r in store.list_crosses(guild_id, statuses=("open",)):
+        if not 0 < (today - date.fromisoformat(r["ex_date"])).days <= CROSS_OVERDUE_DAYS:
+            continue
+        if r["asked_on"] and (today - date.fromisoformat(r["asked_on"])).days < CROSS_ASK_AGAIN_DAYS:
+            continue
+        name = f"{r['company']}({r['code']})" if r["company"] else r["code"]
+        people.setdefault(r["user_name"], []).append(name + (f" {r['shares']}株" if r["shares"] else ""))
+        store.update_cross(guild_id, r["id"], asked_on=today.isoformat())
+    if not people:
+        return ""
+    return "⚠️ 現渡しの報告がまだ: " + " / ".join(f"〈{user}〉{'、'.join(names)}" for user, names in people.items())
 
 
 def add_missing_changes(text: str, changes: list[CrossChange]) -> str:

@@ -22,7 +22,7 @@ import skills
 from signals import asks_rule, asks_schedule, claims_done, promises_later
 from prompts import PROMPTS_DIR, Profile, load
 from store import LoggedMessage, Store
-from tools import NOTE_MAX_CHARS, TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner, add_missing_changes, fit_note
+from tools import NOTE_MAX_CHARS, TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner, add_missing_changes, fit_note, overdue_line
 import when as when_check
 
 log = logging.getLogger("oniya-bot.llm")
@@ -940,4 +940,7 @@ class DeepSeek:
         if text.strip("「」。 \n") in {"", "なし", "(空の応答)"}:  # 「なし。」のような書き方も、投稿しないとみなす
             text = ""
         # 記録・変更したクロスを書き漏らしていたら書き足す（記録を黙って変えない）
-        return add_missing_changes(text, ctx.cross_changes) or None
+        text = add_missing_changes(text, ctx.cross_changes)
+        if signals.CHECKS_CROSSES.search(instruction):  # 報告し忘れると、ずっとクロス中のまま残るため
+            text = "\n\n".join(filter(None, [text, overdue_line(self.store, ctx.guild_id)]))
+        return text or None

@@ -165,6 +165,8 @@ CREATE TABLE IF NOT EXISTS crosses (
     note TEXT,                         -- 取得単価、手数料、逆日歩の実績など
     source_channel_id INTEGER,
     reminder_ids TEXT,                 -- 権利付最終日・権利落ち日のリマインダーの ID（JSON の配列）
+    closed_on TEXT,                    -- 現渡しした日（YYYY-MM-DD）
+    asked_on TEXT,                     -- 現渡しの報告がまだだと、最後に知らせた日（YYYY-MM-DD）
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -379,6 +381,10 @@ class Store:
         for col, kind in (("last_run_at", "INTEGER"), ("last_result", "TEXT"), ("cancelled_at", "INTEGER")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE reminders ADD COLUMN {col} {kind}")
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(crosses)")}
+        for col in ("closed_on", "asked_on"):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE crosses ADD COLUMN {col} TEXT")
         if self.db.execute("PRAGMA user_version").fetchone()[0] < 1:
             self._split_dms()
             self.db.execute("PRAGMA user_version = 1")
@@ -854,7 +860,7 @@ class Store:
         return self.db.execute("SELECT * FROM crosses WHERE id = ? AND guild_id = ?", (cross_id, guild_id)).fetchone()
 
     CROSS_FIELDS = ("code", "company", "shares", "broker", "short_type", "record_date", "last_cum_date", "ex_date",
-                    "status", "note", "reminder_ids")
+                    "status", "note", "reminder_ids", "closed_on", "asked_on")
 
     def update_cross(self, guild_id: int, cross_id: int, **fields: Any) -> bool:
         fields = {k: v for k, v in fields.items() if k in self.CROSS_FIELDS}
@@ -1087,7 +1093,7 @@ class Store:
         "benefits": "SELECT id, user_name, code, company, content, quantity, expires_on, status, note, created_at"
                     " FROM main.benefits WHERE guild_id = {gid}",
         "crosses": "SELECT id, user_name, code, company, shares, broker, short_type, record_date, last_cum_date, ex_date,"
-                   " status, note, created_at FROM main.crosses WHERE guild_id = {gid}",
+                   " status, closed_on, note, created_at FROM main.crosses WHERE guild_id = {gid}",
         "watchlist": "SELECT p.name AS user_name, w.code, w.note, w.created_at FROM main.watchlist w"
                      " LEFT JOIN main.people p ON p.guild_id = w.guild_id AND p.user_id = w.user_id WHERE w.guild_id = {gid}",
         "reminders": "SELECT id, text, due_at, rule, mode, active FROM main.reminders WHERE guild_id = {gid}",

@@ -11,7 +11,7 @@
 # 書き方
 次の JSON だけを返す。出来事がなければ {"events": []}。
 {"events": [{"action": "open|planned|closed|half", "code": "4桁の銘柄コード（分からなければ空）", "company": "会社名",
-"shares": 株数の数値（分からなければ null）, "broker": "証券会社（分からなければ空）",
+"shares": 株数の数値（closed なら現渡しした株数。分からなければ null）, "broker": "証券会社（分からなければ空）",
 "short_type": "一般|制度|不明", "date": "約定日・現渡しの日 YYYY-MM-DD（分からなければ投稿日）",
 "month": 権利月の数値（本文に「2月クロス」などと書いてあるときだけ。なければ null）, "note": "補足（なければ空）"}]}
 

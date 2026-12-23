@@ -37,7 +37,9 @@ from llm import BURST_GAP, DeepSeek, LLMConfig, Plan, history_window
 from prompts import load_profile
 from store import WEEKDAYS_JA, LoggedMessage, Rule, Store, space_id
 from market import ALERT_TAGS, normalize_code
-from tools import FOLLOWUPS_ENABLED, ToolContext, add_missing_changes, schedule_benefit_reminders
+from tools import (
+    FOLLOWUPS_ENABLED, ToolContext, add_missing_changes, find_cross, same_broker, schedule_benefit_reminders,
+)
 from vision import IMAGE_TYPES, Vision
 import applog
 import signals
@@ -602,13 +604,22 @@ class OniyaBot(discord.Client):
                 continue
             day = str(e.get("date") or "")[:10] or message.created_at.date().isoformat()
             if e["action"] == "closed":
-                current = self.store.list_crosses(gid, user_id=uid, code=code)
+                current = [r for r in self.store.list_crosses(gid, user_id=uid, code=code) if same_broker(r["broker"], e.get("broker"))]
                 if current:
-                    target = min(current, key=lambda r: abs((datetime.fromisoformat(r["ex_date"]).date()
-                                                             - datetime.fromisoformat(day).date()).days))
-                    result = await tools.run("update_cross", json.dumps({"id": target["id"], "status": "closed"}), ctx)
-                    log.info("クロスを現渡し済みにしました: %s %s -> %s", name, code, result[:200])
-                    done += 1
+                    # 建てたものを予定より先に見て、権利落ち日が現渡しの日に近い権利の分を選ぶ
+                    near = min(current, key=lambda r: (r["status"] != "open", abs((
+                        datetime.fromisoformat(r["ex_date"]).date() - datetime.fromisoformat(day).date()).days)))
+                    group = [r for r in current if (r["status"], r["ex_date"]) == (near["status"], near["ex_date"])]
+                    shares = int(e["shares"]) if str(e.get("shares") or "").isdigit() else None
+                    try:
+                        target = find_cross(group, e.get("broker"), shares)
+                    except ValueError as err:  # 違う方を閉じるより、残しておく（権利落ち日の後に「報告がまだ」と知らせる）
+                        log.warning("現渡しの報告がどのクロスか決められず、記録を変えていません: %s %s %s", name, code, err)
+                        continue
+                    change = {"id": target["id"], "status": "closed", "on_date": day, **({"shares": shares} if shares else {})}
+                    result = await tools.run("update_cross", json.dumps(change), ctx)
+                    log.info("現渡しの報告を記録しました: %s %s -> %s", name, code, result[:200])
+                    done += '"ok": true' in result
                     continue
             args = {k: v for k, v in {
                 "code": code, "status": e["action"], "on_date": day, "shares": e.get("shares"),
