@@ -29,7 +29,7 @@ from aiohttp import web
 
 import applog
 import skills
-from store import WEEKDAYS_JA
+from store import WEEKDAYS_JA, space_id
 from webui import card, empty, icon, kpi, layout, markdown, table
 from prompts import PROFILES_DIR, PROMPTS_DIR
 from tools import TASK_TOOL_NAMES, TOOL_DEFS
@@ -513,6 +513,9 @@ class Dashboard:
         names = {g.id: g.name for g in self.bot.guilds}
 
         def chan(cid: int) -> str:
+            who = db.execute("SELECT name FROM people WHERE guild_id = ? ORDER BY updated_at DESC", (space_id(None, cid),)).fetchone()
+            if who:  # DM は相手の名前で出す
+                return f"DM（{who['name']}）"
             ch = self.bot.get_channel(cid)
             return f"#{ch.name}" if ch is not None and hasattr(ch, "name") else str(cid)
 
@@ -539,7 +542,7 @@ class Dashboard:
             ("watch", "監視銘柄", "search", table(["人", "銘柄", "メモ"], [[r["name"] or r["user_id"], r["code"], r["note"]] for r in watch])),
             ("channels", "チャンネルの役割", "terminal", table(
                 ["サーバー", "チャンネル", "積極的に話す", "優待の報告", "知らせの送り先"],
-                [[names.get(r["guild_id"], r["guild_id"]), chan(r["channel_id"]), "○" if r["proactive"] else "",
+                [[names.get(r["guild_id"], "DM" if r["guild_id"] < 0 else r["guild_id"]), chan(r["channel_id"]), "○" if r["proactive"] else "",
                   "○" if r["benefit_reports"] else "", "○" if r["home"] else ""] for r in chans])),
         ]
         counts = {"crosses": len(crosses), "benefits": len(benefits), "reminders": len(reminders), "watch": len(watch), "channels": len(chans)}

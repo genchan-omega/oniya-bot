@@ -35,7 +35,7 @@ from openai import APIStatusError, OpenAIError
 import mentions
 from llm import BURST_GAP, DeepSeek, LLMConfig, Plan, history_window
 from prompts import load_profile
-from store import WEEKDAYS_JA, LoggedMessage, Rule, Store
+from store import WEEKDAYS_JA, LoggedMessage, Rule, Store, space_id
 from market import ALERT_TAGS, normalize_code
 from tools import FOLLOWUPS_ENABLED, ToolContext, cross_changes_note, schedule_benefit_reminders
 from vision import IMAGE_TYPES, Vision
@@ -127,6 +127,13 @@ def load_llm_config() -> LLMConfig:
             os.getenv("THINKING", "auto").strip().lower(), os.getenv("THINKING", "auto").strip().lower()),
         web_search=_bool_env("WEB_SEARCH", True),
     )
+
+
+def space_of(where: discord.Message | discord.Interaction) -> int:
+    """発言・コマンドの場所の、記録を分ける番号（サーバーごと、DM は相手ごと）。"""
+    if isinstance(where, discord.Interaction):
+        return space_id(where.guild_id, where.channel_id or where.user.id)
+    return space_id(where.guild.id if where.guild else None, where.channel.id)
 
 
 @dataclass
@@ -389,7 +396,7 @@ class OniyaBot(discord.Client):
             reply_author, reply_content = "不明", "（削除されたか、読み込めない発言）"
         return LoggedMessage(
             id=message.id,
-            guild_id=message.guild.id if message.guild else 0,
+            guild_id=space_of(message),
             channel_id=message.channel.id,
             author_id=message.author.id,
             author_name=message.author.display_name,
@@ -810,17 +817,17 @@ class OniyaBot(discord.Client):
         self.store.record_run(row["id"], result, now_ts)
 
     async def tidy_memories(self, now_ts: int) -> None:
-        """前の日から記憶が増えたサーバーだけ、覚えていることの重複と食い違いを片づける。"""
-        for guild in self.guilds:
-            facts = self.store.list_memories(guild.id, "fact", 1000)
+        """前の日から記憶が増えたサーバー・DM だけ、覚えていることの重複と食い違いを片づける。"""
+        for gid in [*(g.id for g in self.guilds), *self.store.dm_spaces()]:
+            facts = self.store.list_memories(gid, "fact", 1000)
             if not any(m["created_at"] > now_ts - MEMORY_TIDY_LOOKBACK_SEC for m in facts):
                 continue
             try:
-                done = await self.deepseek.tidy_memories(guild.id)
+                done = await self.deepseek.tidy_memories(gid)
             except Exception:  # 整理できなくても記憶はそのまま残るので、ログだけ残す
-                log.exception("記憶の整理に失敗しました guild=%s", guild.id)
+                log.exception("記憶の整理に失敗しました guild=%s", gid)
                 continue
-            log.info("記憶の整理 guild=%s 件数=%d 変えた=%d", guild.id, len(facts), len(done))
+            log.info("記憶の整理 guild=%s 件数=%d 変えた=%d", gid, len(facts), len(done))
 
     def _quiet_until(self, now: datetime) -> datetime | None:
         """今が声をかけない時間帯なら、その終わりの日時を返す。"""
@@ -987,8 +994,8 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         # 自分や他の bot の発言も含めて、全て記録する
         if message.type in (discord.MessageType.default, discord.MessageType.reply, discord.MessageType.chat_input_command):
             store.log_message(bot.to_logged(message))
-            if not message.author.bot and message.guild:
-                store.touch_person(message.guild.id, message.author.id, message.author.display_name)
+            if not message.author.bot:
+                store.touch_person(space_of(message), message.author.id, message.author.display_name)
         if message.author.bot or not message_text(message):
             return
         if message.guild and store.is_benefit_report_channel(message.channel.id):
@@ -998,21 +1005,24 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
             job.add_done_callback(bot.running_tasks.discard)
         if not bot.can_speak(message.channel):
             return  # 発言できないチャンネルでは、名前を呼ばれても判定しない（判定の料金がむだになるため）
-        if message.guild and store.muted_until(message.guild.id):
+        if store.muted_until(space_of(message)):
             return  # /quiet で黙っている間は、メンションされても返事をしない
 
         addressed = bot.is_addressed(message)
         if REPLY_MODE == "mention" and not addressed:
             return  # メンション・bot への返信以外には返事をしない（REPLY_MODE=auto で下の判定が動く）
-        if not addressed and bot.aimed_at_others(message):
+        dm = message.guild is None  # DM の相手は bot だけなので、誰かの名前が書かれていても bot への発言
+        if not addressed and not dm and bot.aimed_at_others(message):
             return  # 他の人へのメンション・他の人への返信には、積極的に話すチャンネルでも口を挟まない
-        state = bot.state(message.channel.id, message.guild.id if message.guild else 0)
+        state = bot.state(message.channel.id, space_of(message))
         proactive = store.is_proactive(message.channel.id)
         # メンションも返信もない発言は、次のどれかのときだけ判定する。それ以外は返事をしない
         #   - 積極的に話すチャンネル（/channel proactive:True）
         #   - 会話中（bot の最後の返事から CONVERSATION_TIMEOUT 秒以内）
         #   - bot の名前が書かれている
-        if not addressed and not (proactive or state.is_active() or bot.calls_name(message)):
+        # DM の会話の始まりは、メンションがなくても判定せずに返事をする（続けて書かれる発言は、下と同じように待ってまとめる）
+        opening = dm and not state.is_active()
+        if not addressed and not (opening or proactive or state.is_active() or bot.calls_name(message)):
             return
 
         # 名前で呼ばれた発言は待たずに判定する。それ以外は、続けて書かれる発言をまとめるため少し待つ
@@ -1031,7 +1041,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
             ref = message.reference.resolved if message.reference else None
             if isinstance(ref, discord.Message):
                 await bot.read_images(ref)  # 画像への返信で「これ何？」と聞かれた場合
-            if addressed:
+            if addressed or opening:
                 await bot.respond(message, state)
                 return
             try:
@@ -1062,11 +1072,14 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
     # 返事の一言は人格の口調で書かせる（bot.say）。一覧などのデータはそのまま付ける。
     def command_ctx(interaction: discord.Interaction) -> ToolContext:
         name = getattr(interaction.user, "display_name", interaction.user.name)
-        return ToolContext(guild_id=interaction.guild_id or 0, channel_id=interaction.channel_id or 0,
+        return ToolContext(guild_id=space_of(interaction), channel_id=interaction.channel_id or 0,
                            user_id=interaction.user.id, user_name=name, participants={name: interaction.user.id})
 
     async def say(interaction: discord.Interaction, what: str, *, keep: tuple[str, ...] = ()) -> str:
         return mentions.quote(await bot.deepseek.say(command_ctx(interaction), what, keep=keep))
+
+    def here(interaction: discord.Interaction) -> str:
+        return "このサーバー" if interaction.guild_id else "この DM"
 
     async def owner_only(interaction: discord.Interaction) -> bool:
         """持ち主でなければ、本人にだけ見える返事で断って False を返す。"""
@@ -1087,7 +1100,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
     @bot.tree.command(name="quiet", description="bot をしばらく黙らせる（誰でも使える）")
     @app_commands.describe(minutes="黙る時間（分）。既定は30分")
     async def quiet_command(interaction: discord.Interaction, minutes: app_commands.Range[int, 1, 1440] = 30) -> None:
-        gid = interaction.guild_id or 0
+        gid = space_of(interaction)
         await interaction.response.defer()  # 返事はみんなに見える形で送る
         until = int(time.time()) + minutes * 60
         store.set_muted_until(gid, until)
@@ -1099,14 +1112,14 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         who = getattr(interaction.user, "display_name", interaction.user.name)
         await interaction.followup.send(await say(
             interaction,
-            f"{who} に言われたので、{clock} まで黙る（このサーバーでの返事をやめる。頼まれていたリマインダー・タスクの投稿は送る）。"
+            f"{who} に言われたので、{clock} まで黙る（{here(interaction)}での返事をやめる。頼まれていたリマインダー・タスクの投稿は送る）。"
             "早く戻すなら /resume。",
             keep=(clock, "/resume"),
         ), allowed_mentions=NO_MENTIONS)
 
     @bot.tree.command(name="resume", description="/quiet で黙らせた bot をすぐに戻す（誰でも使える）")
     async def resume_command(interaction: discord.Interaction) -> None:
-        gid = interaction.guild_id or 0
+        gid = space_of(interaction)
         await interaction.response.defer()
         was = store.muted_until(gid)
         store.set_muted_until(gid, None)
@@ -1118,7 +1131,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
     @bot.tree.command(name="reminders", description="登録されているリマインダー・定期投稿・タスクの一覧（誰でも使える）")
     async def reminders_command(interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
-        rows = store.upcoming_reminders(interaction.guild_id or 0)
+        rows = store.upcoming_reminders(space_of(interaction))
         if not rows:
             await interaction.followup.send(await say(interaction, "登録されているリマインドは今はない。"), ephemeral=True, allowed_mentions=NO_MENTIONS)
             return
@@ -1147,16 +1160,16 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         if not await owner_only(interaction):
             return
         await interaction.response.defer(ephemeral=True)
-        gid = interaction.guild_id or 0
+        gid = space_of(interaction)
         facts = store.list_memories(gid, "fact", 100)
         summaries = store.list_memories(gid, "summary", 10)
         style = store.get_style(gid)
-        lines = [await say(interaction, "このサーバーで覚えていることを見せる。"), ""]
+        lines = [await say(interaction, f"{here(interaction)}で覚えていることを見せる。"), ""]
         lines += ["**覚えていること**"] + ([f"[{m['id']}] {m['content']}" for m in facts] or ["（なし）"])
         lines += ["", "**最近の会話の要約**"] + (
             [f"[{m['id']}] {store.fmt(m['created_at'])}: {m['content']}" for m in summaries] or ["（なし）"]
         )
-        lines += ["", "**このサーバーでの追加の指定**", style or "（なし）"]
+        lines += ["", f"**{here(interaction)}での追加の指定**", style or "（なし）"]
         mine = store.get_people(gid, [interaction.user.id])
         lines += ["", "**あなたの人物ノート**", (mine[0]["note"] if mine and mine[0]["note"] else None) or "（なし）"]
         lines += ["", "消したい項目は「[id] を忘れて」「俺のノート消して」と言ってくれ。"]
@@ -1176,7 +1189,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
             return
         await interaction.response.defer(ephemeral=True)
         cid = interaction.channel_id or 0
-        gid = interaction.guild_id or 0
+        gid = space_of(interaction)
         changes = {k: v for k, v in (("proactive", proactive), ("benefit_reports", benefit_reports), ("home", home)) if v is not None}
         names = {"proactive": "積極的に話す", "benefit_reports": "優待の報告を読み取る", "home": "知らせの送り先"}
         for flag, on in changes.items():
@@ -1210,7 +1223,7 @@ def create_bot(deepseek: DeepSeek, store: Store, vision: Vision) -> OniyaBot:
         if not await owner_only(interaction):
             return
         await interaction.response.defer(ephemeral=True)
-        gid = interaction.guild_id or 0
+        gid = space_of(interaction)
         if level is not None:
             store.set_followup_level(gid, level.value)
         cur = store.get_followup_level(gid)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -15,6 +16,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+
+log = logging.getLogger("oniya-bot.store")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS reminders (
@@ -273,6 +276,14 @@ class LoggedMessage:
 WEEKDAYS_JA = "月火水木金土日"
 
 
+def space_id(guild_id: int | None, channel_id: int) -> int:
+    """記録を分ける単位の番号（各表の guild_id に入れる）。サーバーならその ID、DM ならチャンネル ID を負にしたもの。
+
+    DM は相手ごとにチャンネルが違うので、DM 1つずつが別のサーバーのように分かれる。サーバーの ID は正なので重ならない。
+    番号を決めるのはここだけにする（以前は全ての DM が 0 で、他の人の記憶やリマインダーが見えていた）。"""
+    return guild_id or -channel_id
+
+
 @dataclass
 class Rule:
     """繰り返しの規則。freq は daily / weekly / monthly。"""
@@ -368,6 +379,44 @@ class Store:
         for col, kind in (("last_run_at", "INTEGER"), ("last_result", "TEXT"), ("cancelled_at", "INTEGER")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE reminders ADD COLUMN {col} {kind}")
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < 1:
+            self._split_dms()
+            self.db.execute("PRAGMA user_version = 1")
+
+    def _split_dms(self) -> None:
+        """全ての DM で共通だった記録（guild_id = 0）を、DM ごとの番号（space_id）に分ける。最初の起動で1回だけ行う。
+
+        誰のものか分からない記録は 0 のまま残す。0 を読む場所はもうないので、どの DM にも出ない。"""
+        # 誰の DM がどのチャンネルか（DM の相手は1人なので、1人につき1つ）
+        dms = {r["user_id"]: r["channel_id"] for r in self.db.execute(
+            "SELECT author_id AS user_id, channel_id FROM messages WHERE guild_id = 0 AND is_bot = 0"
+            " UNION SELECT user_id, channel_id FROM reminders WHERE guild_id = 0 AND channel_id != 0"
+            " UNION SELECT user_id, channel_id FROM events WHERE guild_id = 0 AND channel_id != 0"
+        )}
+        # 1. どの DM で登録したかが残っているもの
+        for table in ("messages", "reminders", "events", "followups", "channel_settings"):
+            self.db.execute(f"UPDATE {table} SET guild_id = -channel_id WHERE guild_id = 0")
+        for table in ("benefits", "crosses"):
+            self.db.execute(f"UPDATE {table} SET guild_id = -source_channel_id WHERE guild_id = 0 AND source_channel_id IS NOT NULL")
+        # 2. 誰のものかが残っているもの
+        owned = ("memories", "people", "benefits", "crosses", "watchlist")
+        for user_id, channel_id in dms.items():
+            for table in owned:
+                self.db.execute(f"UPDATE {table} SET guild_id = ? WHERE guild_id = 0 AND user_id = ?", (-channel_id, user_id))
+        # 3. 会話の要約と DM の設定には持ち主が残っていない。DM を使った人が1人だけと分かるときだけ、その人に移す
+        others = any(self.db.execute(f"SELECT 1 FROM {t} WHERE guild_id = 0 AND user_id IS NOT NULL LIMIT 1").fetchone() for t in owned)
+        if len(set(dms.values())) == 1 and not others:
+            space = -next(iter(dms.values()))
+            for table in ("memories", "guild_settings"):
+                self.db.execute(f"UPDATE {table} SET guild_id = ? WHERE guild_id = 0", (space,))
+        left = {t: n for t in (*owned, "guild_settings")
+                if (n := self.db.execute(f"SELECT COUNT(*) FROM {t} WHERE guild_id = 0").fetchone()[0])}
+        if dms or left:
+            log.info("DM の記録を相手ごとに分けました: DM %d 件、持ち主が分からず残したもの %s", len(set(dms.values())), left or "なし")
+
+    def dm_spaces(self) -> list[int]:
+        """覚えていることがある DM の番号（space_id）の一覧。"""
+        return [r[0] for r in self.db.execute("SELECT DISTINCT guild_id FROM memories WHERE guild_id < 0 AND kind = 'fact'")]
 
     # ---- 時刻の変換 ----
     def parse_local(self, text: str) -> int:
@@ -711,7 +760,9 @@ class Store:
         self.db.commit()
 
     def home_channel(self, guild_id: int) -> int | None:
-        """bot が知らせを送るチャンネル。設定がなければ、積極的に話すチャンネルのどれか。"""
+        """bot が知らせを送るチャンネル。設定がなければ、積極的に話すチャンネルのどれか。DM ならその DM。"""
+        if guild_id < 0:
+            return -guild_id
         row = self.db.execute(
             "SELECT channel_id FROM channel_settings WHERE guild_id = ? AND (home = 1 OR proactive = 1)"
             " ORDER BY home DESC, channel_id LIMIT 1",
