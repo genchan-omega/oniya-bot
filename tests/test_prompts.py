@@ -18,7 +18,7 @@ from prompts import PROFILES_DIR, PROMPTS_DIR, render
 ROOT = PROMPTS_DIR.parent
 VARIABLES = {"name", "model", "max_chars", "channel", "instruction", "part", "limit"}  # llm.py が渡す変数
 # 毎回のシステムの指示に入るもの（llm.DeepSeek.system_prompt）。いつも入れるスキル（always）の本文も足す
-SYSTEM_FILES = [PROMPTS_DIR / "RULES.md", PROMPTS_DIR / "TOOLS.md", *sorted(PROFILES_DIR.glob("*/SOUL.md")),
+SYSTEM_FILES = [PROMPTS_DIR / "RULES.md", PROMPTS_DIR / "TOOLS.md", PROMPTS_DIR / "LIMITS.md", *sorted(PROFILES_DIR.glob("*/SOUL.md")),
                 *sorted(PROFILES_DIR.glob("*/examples/*.md"))]
 SYSTEM_BUDGET_CHARS = 11000  # 2026-12-09 時点で約1万字。超えたら、足す前に重複・古い決まりを整理する
 RULE_FILES = [*SYSTEM_FILES, *sorted(skills.SKILLS_DIR.glob("*.md"))]

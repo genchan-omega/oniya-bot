@@ -22,7 +22,7 @@ import skills
 from signals import asks_rule, asks_schedule, claims_done, promises_later
 from prompts import PROMPTS_DIR, Profile, load
 from store import LoggedMessage, Store
-from tools import NOTE_MAX_CHARS, TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner, cross_changes_note, fit_note
+from tools import NOTE_MAX_CHARS, TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner, add_missing_changes, fit_note
 import when as when_check
 
 log = logging.getLogger("oniya-bot.llm")
@@ -124,6 +124,7 @@ PROMISE_NOTE = (
     "- 予定ではなく、これからの返事の書き方・作業のやり方を変えると引き受けたなら、set_reply_style・save_skill・remember で保存する"
     "（保存しないと次の会話では忘れる）。その指示が登録済みの予定（タスク・定期投稿・リマインダー）にも関わるなら、"
     "list_reminders で探して update_reminder で直す（メンションをやめる、短くする、など）。\n"
+    "- 保存しても守れないこと（「あなたには変えられないこと」）なら note_code_fix で記録し、コードの修正がいると正直に書く。\n"
     "- 登録しない・できないなら、あとでやるとは書かずに書き直す。\n"
     "- 依頼でも約束でもない（ただの質問への答え、list_reminders で確かめた既存の予定の説明、など）なら、下書きをそのまま出力する。"
 )
@@ -376,6 +377,7 @@ class DeepSeek:
 
         # 2. 道具の使い方とスキルの一覧
         parts.append(load(PROMPTS_DIR / "TOOLS.md", **values))
+        parts.append(load(PROMPTS_DIR / "LIMITS.md", **values))
         skill_list = skills.prompt_section()
         if skill_list:
             parts.append(skill_list)
@@ -385,17 +387,9 @@ class DeepSeek:
         return f"{datetime.fromtimestamp(m['created_at'], self.store.tz):%Y-%m-%d %H:%M}"
 
     def server_prompt(self, ctx: ToolContext) -> str | None:
-        """3. このサーバーの決まりと共有メモリ（変わりやすいものほど後ろ）。何もなければ None。"""
+        """3. このサーバーの情報と決まり。何もなければ None。
+        決まりは、要約やノートに埋もれず守られるよう、いちばん後ろ（会話のすぐ前）に置く。"""
         parts = []
-        style = self.store.get_style(ctx.guild_id)
-        if style:
-            parts.append(f"# このサーバーでの追加の指定（人格より優先する）\n{style}")
-        facts = self.store.list_memories(ctx.guild_id, "fact", self.cfg.fact_limit)
-        if facts:
-            parts.append(
-                "# 覚えていること（[id] 保存した日時 内容。食い違うときは、保存した日時の新しい方に従う）\n"
-                + "\n".join(f"[{m['id']}] {self.memory_day(m)} {m['content']}" for m in facts)
-            )
         # 人物ノートは、会話に出ている人の分だけ渡す。ID の順に並べ、会話中に並びが変わらないようにする
         ids = sorted({*ctx.participants.values(), ctx.user_id})
         notes = [r for r in self.store.get_people(ctx.guild_id, ids) if r["note"]]
@@ -410,6 +404,16 @@ class DeepSeek:
                 "# 過去の会話の要約（古い順）\n"
                 + "\n".join(f"- {self.store.fmt(m['created_at'])}: {m['content']}" for m in summaries)
             )
+        style = self.store.get_style(ctx.guild_id)
+        facts = self.store.list_memories(ctx.guild_id, "fact", self.cfg.fact_limit)
+        if style or facts:
+            rules = "# 必ず守る決まり・覚えていること\n\nこのサーバーで頼まれたこと。人格・スキルの書式・予定の指示と食い違うときも、ここに従う。\n"
+            if style:
+                rules += f"\n## 追加の指定\n{style}\n"
+            if facts:
+                rules += ("\n## 覚えていること（[id] 保存した日時 内容。食い違うときは、保存した日時の新しい方に従う）\n"
+                          + "\n".join(f"[{m['id']}] {self.memory_day(m)} {m['content']}" for m in facts))
+            parts.append(rules)
         return "\n\n".join(parts) or None
 
     def _tool_defs(self, names: set[str] | None = None) -> list[dict[str, Any]]:
@@ -513,6 +517,9 @@ class DeepSeek:
         correcting = corrects_answer(conversation)
         if correcting and not plan.think:
             plan.think, plan.why = True, "前の答えへの指摘"
+        new_rule = any(asks_rule(m.content) for m in trailing_burst(conversation))
+        if new_rule and not plan.think:
+            plan.think, plan.why = True, "これからの決まり"  # 保存するか、変えられないことかを見分けさせる
         log.info("thinking=%s 市況=%s 銘柄=%s（%s）", "オン" if self._use_thinking(plan.think) else "オフ",
                  plan.market, ",".join(plan.codes) or "-", plan.why)
         messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt(ctx)}]
@@ -524,6 +531,8 @@ class DeepSeek:
             content += "\n\n" + CORRECTION_NOTE
         if asks_news(conversation):
             content += "\n\n" + NEWS_NOTE
+        if new_rule:
+            content += "\n\n" + load(PROMPTS_DIR / "NEW_RULE.md")
         brief = await self.market_brief(plan)
         if brief:  # 毎回変わる内容なので、キャッシュが効くよう最後に置く
             content += "\n\n" + BRIEF_NOTE + "\n" + brief
@@ -895,7 +904,7 @@ class DeepSeek:
         later = ""
         if newer:
             later = (
-                "# 予定を登録した後に決まったこと（下の「実行する予定」と食い違うところは、こちらに従う）\n"
+                "# 予定を登録した後に決まったこと（必ず守る。下の「実行する予定」やスキルの書式と食い違うところは、こちらに従う）\n"
                 + "\n".join(f"- [{m['id']}] {self.memory_day(m)} {m['content']}" for m in newer) + "\n\n"
             )
         messages.append({
@@ -904,8 +913,9 @@ class DeepSeek:
                 f"{later}# 実行する予定\n{instruction}\n\n"
                 f"- 頼んだ人: 〈{owner}〉\n- 登録した日時: {self.store.fmt(registered_at)}\n- 繰り返し: {repeat}\n\n"
                 f"# 現在の日時\n{now:%Y-%m-%d %H:%M}（{self.store.tz}）\n\n"
-                # 会話の決まり（登録したら伝える など）に引きずられて登録の報告を投稿しやすいので、最後にもう一度示す
-                "（最後の出力は「出力するもの」の1〜4のどれかに従う。登録・記録だけの予定なら「なし」）"
+                # 会話の決まり（登録したら伝える など）に引きずられて作業の報告を投稿しやすいので、最後にもう一度示す
+                "（最後の出力は「出力するもの」の1〜5のどれかに従う。リマインダーの登録だけの予定なら「なし」。"
+                "クロスの確認がうまくいったら、新しく記録・変更した銘柄の一覧だけで、1文字目は〈。やったこと・やらなかったことの説明は書かない）"
             ),
         })
         base_len = len(messages)
@@ -929,5 +939,5 @@ class DeepSeek:
             log.warning("タスクの結果の中の曜日を直しました: %s", "、".join(fixed))
         if text.strip("「」。 \n") in {"", "なし", "(空の応答)"}:  # 「なし。」のような書き方も、投稿しないとみなす
             text = ""
-        # 記録・変更したクロスは、モデルが書いたかに関わらず必ず投稿に載せる（人が見て誤りを直せるように）
-        return cross_changes_note(text, ctx.cross_changes) or None
+        # 記録・変更したクロスを書き漏らしていたら書き足す（記録を黙って変えない）
+        return add_missing_changes(text, ctx.cross_changes) or None

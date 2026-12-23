@@ -66,6 +66,10 @@ class Runner:
         ctx = tools.ToolContext(guild_id=GUILD, channel_id=self.channel, user_id=USER, user_name=case.user,
                                 participants={case.user: USER})
         self.calls = []
+        for table in ("memories", "crosses"):  # 前の回・前のケースで覚えたことを残さない
+            self.store.db.execute(f"DELETE FROM {table}")
+        for fact in case.facts:
+            self.store.add_memory(GUILD, "fact", fact, USER, created_at=now - 3600)
         if case.task:
             ctx.in_task = True
             self.store.db.execute("DELETE FROM reminders")  # 前の回で登録した分が残ると、二重登録を避けて何もしない

@@ -57,7 +57,7 @@ TASK_TOOL_NAMES = {
     "list_disclosures", "read_disclosure", "list_watchlist", "list_benefits", "list_crosses", "query_db",
     # 報告チャンネルの見回り（cross-status）で、建てたクロスを記録し、現渡しの報告があれば閉じる。2026-12-21 に、
     # 楽天(4755)のクロスを見つけても「記録する手段がない」と記録できなかったため加えた。読み間違いは人が投稿を見て
-    # 会話で直す前提なので、記録・変更したものは必ず投稿に書く（ToolContext.cross_changes と cross_changes_note）。
+    # 会話で直す前提なので、記録・変更したものは必ず投稿に書く（ToolContext.cross_changes と add_missing_changes）。
     # タスクの中では、頼まれていないリマインドは入れない
     "add_cross", "update_cross",
 }
@@ -66,7 +66,7 @@ TASK_REGISTER_TOOLS = {"create_reminder", "add_followup"}
 RECORD_TOOLS = {
     "set_reply_style", "save_skill", "delete_skill", "remember", "forget", "update_person_note", "cancel_reminder",
     "delete_event", "add_benefit", "update_benefit", "add_cross", "update_cross", "watch_stock", "unwatch_stock",
-    "add_followup", "cancel_followup", "set_followups_for_me", "update_reminder",
+    "add_followup", "cancel_followup", "set_followups_for_me", "update_reminder", "note_code_fix",
 }
 TASK_TOOL_NAMES |= {"list_channels", "read_channel", "find_message_link", "analyze_channel", "read_skill"}
 READ_CHANNEL_MAX = 300  # read_channel で一度に読む最大の発言数
@@ -125,8 +125,16 @@ class ToolContext:
     # read_channel / analyze_channel などで読んだ発言の書き手（本人と bot を除く）。
     # 読んだ人の分の記録で about を書き忘れると話している本人の記録になってしまうので、そのときは止める
     read_authors: set[str] = field(default_factory=set)
-    # この実行で記録・変更した優待クロス（1件1行）。タスクでは投稿の最後に必ず書き添える
-    cross_changes: list[str] = field(default_factory=list)
+    # この実行で記録・変更した優待クロス。タスクの投稿に書き漏れていたら、書き足す
+    cross_changes: list["CrossChange"] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CrossChange:
+    user: str
+    code: str
+    company: str
+    line: str  # 投稿に書くときの1行（「✅ 銘柄(コード) 株数・一般」）
 
 
 def _fn(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -425,9 +433,10 @@ TOOL_DEFS: list[dict[str, Any]] = [
     _fn(
         "remember",
         "後の会話でも使う、サーバー全体に関わる情報を長期の記憶に保存する（決まったこと、内輪のルール、恒例の行事など）。"
-        "特定の人についての情報は update_person_note を使う。",
+        "特定の人についての情報は update_person_note を使う。「あなたには変えられないこと」に当たる頼みは、保存しても守れないので "
+        "note_code_fix を使う。",
         {
-            "content": {"type": "string", "description": "保存する内容（1〜2文）"},
+            "content": {"type": "string", "description": "保存する内容（1〜2文）。決まりなら、どんな場面で・何を書く／書かないかが後で読んで分かるように書く"},
             "replaces": {
                 "type": "array", "items": {"type": "integer"},
                 "description": "この内容で置き換える、前の記憶の id（直す・言い換える・食い違う・同じ件のもの）。保存すると、それらは消える",
@@ -440,6 +449,16 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "長期の記憶から1件削除する。id はシステムの指示にある記憶の一覧で確認する。",
         {"id": {"type": "integer"}},
         ["id"],
+    ),
+    _fn(
+        "note_code_fix",
+        "頼まれたことが、あなたには変えられないこと（プログラムの修正が必要なこと）だったときに、開発する人への依頼として記録する。"
+        "記録しても直るわけではない。返事には、自分では変えられず、コードの修正がいることを正直に書く。",
+        {
+            "request": {"type": "string", "description": "頼まれたこと。どの発言・表示を、どうしてほしいか"},
+            "reason": {"type": "string", "description": "なぜ自分では変えられないか"},
+        },
+        ["request", "reason"],
     ),
     _fn(
         "set_reply_style",
@@ -702,7 +721,7 @@ class ToolRunner:
                         raise ValueError(f"1回の実行で登録できるのは {TASK_MAX_REGISTRATIONS} 件までです")
                     ctx.registered += 1
             result = await handler(args, ctx)
-            if name in RECORD_TOOLS:
+            if name in RECORD_TOOLS and not (isinstance(result, dict) and result.get("ok") is False):
                 ctx.recorded = True
         except Exception as e:  # モデルに失敗を伝えて、言い直しや説明をさせる
             log.warning("ツール %s の実行に失敗しました: %s", name, e)
@@ -1034,6 +1053,11 @@ class ToolRunner:
     async def _t_forget(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         return {"ok": self.store.delete_memory(ctx.guild_id, int(a["id"]))}
 
+    async def _t_note_code_fix(self, a: dict[str, Any], ctx: ToolContext) -> Any:
+        # ダッシュボードのログ（警告）で「コードの修正が必要な頼み」を探せば、開発する人が拾える
+        log.warning("コードの修正が必要な頼み: %s（理由: %s / 頼んだ人: %s）", a["request"], a["reason"], ctx.user_name)
+        return {"ok": True, "直ったか": "まだ直っていない。自分では変えられず、コードの修正がいると返事に書く"}
+
     async def _t_set_reply_style(self, a: dict[str, Any], ctx: ToolContext) -> Any:
         style = str(a.get("style") or "").strip()
         self.store.set_style(ctx.guild_id, style or None)
@@ -1245,17 +1269,16 @@ class ToolRunner:
         return {"ok": True, "result": skills.delete(str(a["name"]))}
 
     # ---- 優待クロス ----
-    def _note_cross(self, ctx: ToolContext, cid: int, verb: str, fields: dict[str, Any]) -> None:
-        """記録・変更したクロスを ctx.cross_changes に1行で残す（タスクの投稿に書き添えるため）。"""
+    def _note_cross(self, ctx: ToolContext, cid: int) -> None:
+        """記録・変更したクロスを ctx.cross_changes に残す（タスクの投稿に書き漏れていないかを確かめるため）。"""
         r = self.store.get_cross(ctx.guild_id, cid)
         if r is None:
             return
         name = f"{r['company']}({r['code']})" if r["company"] else r["code"]
         shares = f" {r['shares']}株" if r["shares"] else ""
-        changed = "・".join(CROSS_FIELD_NAMES.get(k, k) for k in fields if k in CROSS_FIELD_NAMES)
-        line = (f"{verb}: 〈{r['user_name']}〉{name}{shares}・{r['short_type'] or '不明'}"
-                f" → {CROSS_STATUS_NAMES.get(r['status'], r['status'])}（#{cid}）" + (f" 変えた項目: {changed}" if changed else ""))
-        ctx.cross_changes.append(line)
+        body = f"{name}{shares}・{r['short_type'] or '不明'}"
+        line = f"✅ {body}" if r["status"] == "open" else f"{body} → {CROSS_STATUS_NAMES.get(r['status'], r['status'])}"
+        ctx.cross_changes.append(CrossChange(r["user_name"], r["code"], r["company"] or "", line))
 
     def _cross_view(self, r: Any) -> dict[str, Any]:
         keys = ("id", "user_name", "code", "company", "shares", "broker", "short_type", "record_date",
@@ -1301,7 +1324,7 @@ class ToolRunner:
                 fields["status"] = a["status"]
             self.store.update_cross(ctx.guild_id, cid, **fields)
             if fields:
-                self._note_cross(ctx, cid, "更新", fields)
+                self._note_cross(ctx, cid)
             reminders: list[str] = []
             if "status" in fields:
                 cancel_cross_reminders(self.store, ctx.guild_id, cid)
@@ -1315,7 +1338,7 @@ class ToolRunner:
             last_cum_date=str(sched["権利付最終日"]), ex_date=str(sched["権利落ち日"]), status=status,
             note=a.get("note"), source_channel_id=ctx.channel_id,
         )
-        self._note_cross(ctx, cid, "記録", {})
+        self._note_cross(ctx, cid)
         reminders = (schedule_cross_reminders(self.store, ctx.guild_id, cid, fallback_channel=ctx.channel_id)
                      if remind else [])
         out = {"ok": True, "cross": self._cross_view(self.store.get_cross(ctx.guild_id, cid)), "reminders": reminders}
@@ -1351,7 +1374,7 @@ class ToolRunner:
             fields.update(record_date=sched["権利確定日"], last_cum_date=sched["権利付最終日"], ex_date=sched["権利落ち日"])
         self.store.update_cross(ctx.guild_id, cid, **fields)
         if fields:
-            self._note_cross(ctx, cid, "更新", fields)
+            self._note_cross(ctx, cid)
         reminders: list[str] = []
         if "status" in fields or "record_date" in fields:
             cancel_cross_reminders(self.store, ctx.guild_id, cid)
@@ -1515,18 +1538,20 @@ def fit_note(note: str, limit: int = NOTE_MAX_CHARS) -> str:
 
 
 CROSS_STATUS_NAMES = {"planned": "予定", "open": "建てた", "closed": "現渡し済み", "cancelled": "取りやめ"}
-CROSS_FIELD_NAMES = {"status": "状態", "shares": "株数", "broker": "証券会社", "short_type": "売りの種類",
-                     "record_date": "権利日", "note": "メモ"}
 
 
-def cross_changes_note(text: str, changes: list[str]) -> str:
-    """タスクの投稿の最後に、記録・変更したクロスの一覧を書き添える。読み間違いを人が見つけて会話で直せるように、
-    モデルが書き忘れても必ず載せる。"""
-    if not changes:
-        return text
-    lines = "\n".join(f"- {line}" for line in changes)
-    note = f"記録を変えたもの（違っていたら、ここで言ってくれれば直す）\n{lines}"
-    return f"{text}\n\n{note}" if text else note
+def add_missing_changes(text: str, changes: list[CrossChange]) -> str:
+    """記録・変更したクロスのうち、投稿の本文に出ていないものだけを書き足す。
+
+    読み間違いを人が見つけられるよう、記録を黙って変えない。以前は本文にあっても「記録を変えたもの」の一覧を必ず付けていて、
+    同じ内容が2回並び、会話で「出力するな」と言われても止まらなかった（2026-12-23）。"""
+    missing: dict[str, dict[str, str]] = {}
+    for c in changes:
+        if c.user in text and (c.code in text or (c.company and c.company in text)):
+            continue
+        missing.setdefault(c.user, {})[c.code] = f"- {c.line}"  # 同じ銘柄を続けて変えたら、最後の状態だけ
+    blocks = [f"〈{user}〉\n" + "\n".join(lines.values()) for user, lines in missing.items()]
+    return "\n\n".join(filter(None, [text, *blocks]))
 
 
 def result_age(stamp: Any, today: date, tz: Any) -> str:

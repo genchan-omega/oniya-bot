@@ -72,7 +72,7 @@ KIND_COLORS = {
     "benefits": "#84cc16", "task": "#f97316", "analyze": "#a855f7", "vision": "#ff5c8a", "memory_tidy": "#64748b", "other": "#94a3b8",
 }
 TOOL_GROUPS = [
-    ("会話・記憶", {"remember", "forget", "set_reply_style", "update_person_note", "search_messages"}),
+    ("会話・記憶", {"remember", "forget", "note_code_fix", "set_reply_style", "update_person_note", "search_messages"}),
     ("リマインダー・予定・声かけ", {"create_reminder", "create_recurring_post", "schedule_task", "list_reminders",
                               "cancel_reminder", "update_reminder", "add_event", "list_events", "delete_event", "add_followup",
                               "list_followups", "cancel_followup", "set_followups_for_me"}),

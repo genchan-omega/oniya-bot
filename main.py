@@ -37,7 +37,7 @@ from llm import BURST_GAP, DeepSeek, LLMConfig, Plan, history_window
 from prompts import load_profile
 from store import WEEKDAYS_JA, LoggedMessage, Rule, Store, space_id
 from market import ALERT_TAGS, normalize_code
-from tools import FOLLOWUPS_ENABLED, ToolContext, cross_changes_note, schedule_benefit_reminders
+from tools import FOLLOWUPS_ENABLED, ToolContext, add_missing_changes, schedule_benefit_reminders
 from vision import IMAGE_TYPES, Vision
 import applog
 import signals
@@ -798,7 +798,7 @@ class OniyaBot(discord.Client):
         except OpenAIError as e:
             log.exception("タスク %s の実行に失敗しました", row["id"])
             text = f"頼まれていた予定（{row['text'][:50]}）を実行できませんでした。{describe_api_error(e)}"
-            text = cross_changes_note(text, ctx.cross_changes)  # 失敗する前に変えた記録も知らせる
+            text = add_missing_changes(text, ctx.cross_changes)  # 失敗する前に変えた記録も知らせる
             result = f"失敗: DeepSeek のエラー（{e.__class__.__name__}）"
         except Exception as e:  # 想定外のエラーはログと実行の記録に残す（チャンネルには投稿しない）
             log.exception("タスク %s の実行中に想定外のエラーが起きました", row["id"])

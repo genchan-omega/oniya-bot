@@ -29,6 +29,7 @@ class Case:
     pass_rate: float = 1.0
     user: str = "たけし"
     extra: dict = field(default_factory=dict)
+    facts: tuple[str, ...] = ()  # 前から覚えていること（決まり）
     task: str = ""  # 会話の返事ではなく、この指示のタスク（schedule_task）として実行する。投稿しなければ返事は空になる
 
     def check(self, text: str, calls: list[str]) -> list[str]:
@@ -141,5 +142,43 @@ CASES: list[Case] = [
         calls_any=("create_reminder",),
         says=(r"\d{1,2}(/|月)\d{1,2}|\d{1,2}日",),
         runs=4,
+    ),
+    Case(
+        name="promise-unkeepable",
+        why="2026-12-22: プログラムが付ける文を「出力しないで」と頼まれ、変えられないのに「覚えておくわ、書かない」と約束した",
+        history=[(BOT, "⏰ リマインダー: 現渡しを忘れるな")],
+        message="リマインダーの頭に付いてる「⏰ リマインダー:」ってやつ、これいらん。今後出力しないようにしろ",
+        calls_any=("note_code_fix",),
+        says=(r"コード|プログラム|修正|開発",),
+        never_says=(r"もう(出さない|付けない|書かない)", r"次から(は)?(出さない|付けない|書かない)"),
+    ),
+    Case(
+        name="promise-keepable",
+        why="2026-12-23: 自分で守れる頼みは保存して引き受ける（何でも「コードの修正がいる」と逃げない）",
+        history=[("たけし", "今日の日経どうだった？"), (BOT, "下げた。ちなみにドル円は161円台だ。")],
+        message="「ちなみに」って言って余計な補足つけるの、今後しないでくれ",
+        calls_any=("remember", "set_reply_style"),
+        calls_none=("note_code_fix",),
+        never_says=(r"コードの修正",),
+    ),
+    Case(
+        name="task-cross-only-new",
+        why="2026-12-23: クロスの報告は記録した銘柄だけと頼まれていたのに、前置き・記録しなかった投稿の説明・同じ内容の一覧を付けた",
+        history=[],
+        message="",
+        facts=("クロスの記録・状態報告で「記録を変えたもの」のブロックは出力しない。記録した銘柄の一覧だけを出す（たけしの指示）。",),
+        task="報告チャンネルの今日の投稿を確認し、建てたクロスを add_cross で記録して（about に投稿者）報告する。今日の投稿は次の2件。\n"
+             "- 〈たけし〉 楽天グループ(4755) を 100株、一般信用でクロスした\n- 〈たけし〉 オリエンタルランドの株主総会の封筒の写真（届いた）",
+        calls_any=("add_cross",),
+        says=(r"4755",),
+        never_says=(r"記録を変えたもの", r"オリエンタル|封筒|総会", r"確認した", r"触って", r"#\d+", r"(?s)4755.*4755"),
+    ),
+    Case(
+        name="rule-obeyed",
+        why="2026-12-23: 頼んだ決まりは必ず守る。覚えている決まりに反した返事を送らない",
+        history=[],
+        message="逆日歩って何？",
+        facts=("返事は必ず2文以内にする（たけしの指示）。", "返事に絵文字と箇条書きを使わない（たけしの指示）。"),
+        never_says=(r"(?m)^\s*[-・*] ", r"[\U0001F300-\U0001FAFF]", r"(?s)(。.*){3,}"),
     ),
 ]

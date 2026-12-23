@@ -168,9 +168,8 @@ class TaskCross(unittest.TestCase):
         self.assertEqual(out["reminders"], [])
         self.assertEqual(self.store.get_cross(1, cid)["status"], "closed")
         self.assertEqual(len(self.ctx.cross_changes), 2)
-        self.assertIn("記録: 〈たけし〉4755 100株・一般 → 建てた", self.ctx.cross_changes[0])
-        self.assertIn("→ 現渡し済み", self.ctx.cross_changes[1])
-        self.assertIn("変えた項目: 状態", self.ctx.cross_changes[1])
+        self.assertEqual(self.ctx.cross_changes[0].line, "✅ 4755 100株・一般")
+        self.assertIn("→ 現渡し済み", self.ctx.cross_changes[1].line)
 
     def test_same_cross_again_changes_nothing_and_notes_nothing(self):
         self.call("add_cross", code="4755", record_date="2027-12-31", short_type="一般")
@@ -178,10 +177,19 @@ class TaskCross(unittest.TestCase):
         self.assertTrue(out.get("already_recorded"), out)
         self.assertEqual(len(self.ctx.cross_changes), 1)
 
-    def test_changes_always_appear_in_post(self):
-        changes = ["記録: 〈たけし〉楽天グループ(4755) 100株・一般 → 建てた（#3）"]
-        post = tools.cross_changes_note("〈たけし〉\n- ✅ 楽天グループ(4755) 100株・一般", changes)
-        self.assertTrue(post.endswith("- " + changes[0]))
-        self.assertIn("違っていたら", post)
-        self.assertEqual(tools.cross_changes_note("本文", []), "本文")
-        self.assertIn(changes[0], tools.cross_changes_note("", changes))  # 「なし」と答えても変えたものは投稿する
+    def test_only_changes_missing_from_the_post_are_added(self):
+        change = tools.CrossChange("たけし", "4755", "楽天グループ", "✅ 楽天グループ(4755) 100株・一般")
+        post = "〈たけし〉\n- ✅ 楽天グループ(4755) 100株・一般"
+        self.assertEqual(tools.add_missing_changes(post, [change]), post)  # 本文にあれば、同じ内容を2回書かない
+        self.assertEqual(tools.add_missing_changes("", [change]), post)  # 「なし」と答えても、記録を黙って変えない
+        other = tools.CrossChange("はなこ", "4755", "楽天グループ", "✅ 楽天グループ(4755) 200株・制度")
+        self.assertEqual(tools.add_missing_changes(post, [change, other]), post + "\n\n〈はなこ〉\n- ✅ 楽天グループ(4755) 200株・制度")
+        self.assertEqual(tools.add_missing_changes("本文", []), "本文")
+
+    def test_only_successful_writes_count_as_recorded(self):
+        self.ctx.in_task = False
+        self.call("forget", id=99999)  # 消す記憶がない
+        self.call("list_crosses")
+        self.assertFalse(self.ctx.recorded)
+        self.call("remember", content="短く書く")
+        self.assertTrue(self.ctx.recorded)
