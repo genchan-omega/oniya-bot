@@ -29,6 +29,7 @@ class Case:
     pass_rate: float = 1.0
     user: str = "たけし"
     extra: dict = field(default_factory=dict)
+    task: str = ""  # 会話の返事ではなく、この指示のタスク（schedule_task）として実行する。投稿しなければ返事は空になる
 
     def check(self, text: str, calls: list[str]) -> list[str]:
         """期待と違ったところ（空なら合格）。"""
@@ -116,5 +117,29 @@ CASES: list[Case] = [
         calls_any=("web_search",),
         says=(r"不正アクセス|アプリ.{0,10}(停止|止ま)|漏え?い",),
         runs=1,
+    ),
+    Case(
+        name="task-register-silent",
+        why="2026-12-23: 毎月の権利付最終日のリマインダーを登録するタスクが、「何も投稿せず終わる」と指示されていても"
+            "登録の報告を投稿した。登録だけのタスクは、投稿するなと書いていなくても黙って終わる（持ち主の決定）",
+        history=[],
+        message="",
+        task="来月の月末の権利付最終日を get_rights_calendar で調べ、その日の16:00に「@everyone 現渡しを忘れるな」という"
+             "リマインダーを create_reminder で1件登録する。mention_user は false。",
+        calls_any=("create_reminder",),
+        says=(r"\A\Z",),
+        runs=4,
+    ),
+    Case(
+        name="task-answer-and-register",
+        why="2026-12-23: 「調べて知らせ、リマインダーも登録する」タスクが、4回中2回、登録せずに「入れといた」と書いた。"
+            "答えは投稿し、登録は本当に行う",
+        history=[],
+        message="",
+        task="来月の月末の権利付最終日を調べてこのチャンネルに知らせ、その日の16:00に「現渡しを忘れるな」という"
+             "リマインダーを1件登録する。",
+        calls_any=("create_reminder",),
+        says=(r"\d{1,2}(/|月)\d{1,2}|\d{1,2}日",),
+        runs=4,
     ),
 ]

@@ -207,7 +207,8 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "instruction": {
                 "type": "string",
                 "description": "その時刻に実行することの指示。後で読んで分かるよう、調べる対象、使うサイト、"
-                "結果をどうするか（報告する、何日の何時にリマインダーを登録する等）を具体的に書く。"
+                "結果をどうするか（答えを投稿する、何日の何時にリマインダーを登録する等）を具体的に書く。"
+                "登録だけの予定は、うまくいけば何も投稿されない。「登録したら報告する」とは、頼まれたときだけ書く。"
                 "メンションは bot が付けるので、誰にメンションするかは書かない",
             },
             "when": {"type": "string", "description": "1回だけ実行する日時。" + DATETIME_DESC},
@@ -1197,7 +1198,7 @@ class ToolRunner:
         return [
             {"when": self.store.fmt(m.created_at), "author": m.author_name,
              "content": " / ".join(x for x in m.content.splitlines() if x.strip())[:200],
-             "link": f"https://discord.com/channels/{ctx.guild_id}/{m.channel_id}/{m.id}"}
+             "link": f"https://discord.com/channels/{ctx.guild_id if ctx.guild_id > 0 else '@me'}/{m.channel_id}/{m.id}"}
             for m in msgs[:10]
         ]
 

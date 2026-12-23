@@ -204,9 +204,19 @@ ASKS_REMIND = Signal(
     misses=("ペッパー 500株 一般で建てた", "クロスのやり方教えて"),
 )
 
+TASK_REGISTERS = Signal(
+    "task_registers",
+    "タスクの指示が、リマインダーの登録を求めているか。求めているのに create_reminder を一度も呼ばなければ、確かめ直させる",
+    re.compile(r"create_reminder|リマイン(ド|ダー)[^。\n]{0,40}(登録(?!済)|入れ|セット|仕込)|(登録|セット)(する|して)[^。\n]{0,10}リマイン(ド|ダー)"),
+    hits=("その日の16:00に「現渡しを忘れるな」というリマインダーを1件登録する", "create_reminder（現引）: when は権利付最終日の11:30",
+          "権利付最終日の9時にリマインドを入れておく"),
+    misses=("今日の相場を3行で投稿する", "登録済みのリマインダーを一覧で投稿する", "報告する場を読み、建てたクロスを add_cross で記録する"),
+)
+
 SIGNALS: tuple[Signal, ...] = (
     THINK, MARKET, STOCK_CODE, SCHEDULE_ASK, SCHEDULE_CUE, RULE_ASK, RULE_CUE,
     PROMISE_WHEN, PROMISE_DO, PROMISE_END, CLAIM_DONE, CONDITIONAL_OFFER, CORRECTION, ASKS_NEWS, ASKS_REMIND,
+    TASK_REGISTERS,
 )
 
 
@@ -234,6 +244,12 @@ def promises_later(text: str) -> bool:
         if CLAIM_DONE.search(sentence):
             return True
     return False
+
+
+def claims_done(text: str) -> bool:
+    """タスクの投稿に「登録した・入れといた」と書いてあるか（関数を呼んでいなければ事実ではない）。
+    タスクは調べた日時を書くのが普通なので、promises_later と違って「いつ」と「やる」の組み合わせは見ない。"""
+    return any(CLAIM_DONE.search(s) and not CONDITIONAL_OFFER.search(s) for s in re.split(r"[。！？!?\n]", text))
 
 
 def corrects(texts: Sequence[str]) -> bool:
@@ -265,6 +281,9 @@ SITUATIONS: tuple[tuple[Callable[[str], bool], str, bool], ...] = (
     (promises_later, "建てたら教えてくれれば、リマインドも入れとくわ", False),
     (promises_later, "ペッパーは12/26が権利付最終日だ。", False),
     (promises_later, "今、物語コーポレーション(3097)を記録に入れる。現物100株・信用売り100株で両建て。", True),
+    (claims_done, "権利付最終日は1/27(水)だ。16:00に「現渡しを忘れるな」でリマインダー入れといた", True),
+    (claims_done, "1/27の11:30と16:00のリマインダー、2件とも登録できなかった。", False),
+    (claims_done, "1月の権利付最終日は1/27(水)だな。クロスは27日の大引けまでに建てるんだぞ。", False),
     (asks_remind, "ペッパー建てた、権利日前にリマインドして", True),
     (asks_remind, "ペッパー 500株 一般で建てた", False),
 )

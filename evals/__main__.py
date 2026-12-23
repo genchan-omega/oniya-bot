@@ -66,6 +66,11 @@ class Runner:
         ctx = tools.ToolContext(guild_id=GUILD, channel_id=self.channel, user_id=USER, user_name=case.user,
                                 participants={case.user: USER})
         self.calls = []
+        if case.task:
+            ctx.in_task = True
+            self.store.db.execute("DELETE FROM reminders")  # 前の回で登録した分が残ると、二重登録を避けて何もしない
+            text = await self.ds.run_task(ctx, instruction=case.task, owner=case.user, registered_at=now - 86400, repeat="毎月1日 09:00")
+            return text or "", list(self.calls)
         text = await self.ds.answer(conversation, ctx, plan=Plan(case.think, why="評価"))
         return text, list(self.calls)
 

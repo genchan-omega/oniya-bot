@@ -19,7 +19,7 @@ from openai import APIStatusError, AsyncOpenAI
 
 import signals
 import skills
-from signals import asks_rule, asks_schedule, promises_later
+from signals import asks_rule, asks_schedule, claims_done, promises_later
 from prompts import PROMPTS_DIR, Profile, load
 from store import LoggedMessage, Store
 from tools import NOTE_MAX_CHARS, TASK_TOOL_NAMES, TOOL_DEFS, ToolContext, ToolRunner, cross_changes_note, fit_note
@@ -126,6 +126,16 @@ PROMISE_NOTE = (
     "list_reminders で探して update_reminder で直す（メンションをやめる、短くする、など）。\n"
     "- 登録しない・できないなら、あとでやるとは書かずに書き直す。\n"
     "- 依頼でも約束でもない（ただの質問への答え、list_reminders で確かめた既存の予定の説明、など）なら、下書きをそのまま出力する。"
+)
+
+
+TASK_CLAIM_NOTE = (
+    "確認: この予定はリマインダーの登録などを求めているか、今の下書きが登録・記録をしたと書いているように見えますが、"
+    "この実行ではどの登録・記録も成功していません。このまま終わると、当日に何も起きません。\n"
+    "- 「実行する予定」で頼まれている登録・記録なら、今その関数（create_reminder / add_cross / update_cross）を呼ぶ。\n"
+    "- その後、「出力するもの」に従って書き直す。登録したことは書かない。登録できなければ、できなかったと書く。\n"
+    "- 頼まれていない登録なら、登録はせず、登録したという部分を消す。\n"
+    "- 同じ内容がすでに登録されている、登録する条件に当てはまらないなど、登録しないのが正しいなら、下書きをそのまま出力する。"
 )
 
 
@@ -893,16 +903,31 @@ class DeepSeek:
             "content": (
                 f"{later}# 実行する予定\n{instruction}\n\n"
                 f"- 頼んだ人: 〈{owner}〉\n- 登録した日時: {self.store.fmt(registered_at)}\n- 繰り返し: {repeat}\n\n"
-                f"# 現在の日時\n{now:%Y-%m-%d %H:%M}（{self.store.tz}）"
+                f"# 現在の日時\n{now:%Y-%m-%d %H:%M}（{self.store.tz}）\n\n"
+                # 会話の決まり（登録したら伝える など）に引きずられて登録の報告を投稿しやすいので、最後にもう一度示す
+                "（最後の出力は「出力するもの」の1〜4のどれかに従う。登録・記録だけの予定なら「なし」）"
             ),
         })
-        text = (await self._complete(messages, ctx, self._tool_defs(TASK_TOOL_NAMES), kind="task")).strip()
+        base_len = len(messages)
+        tools = self._tool_defs(TASK_TOOL_NAMES)
+        text = (await self._complete(messages, ctx, tools, kind="task")).strip()
+        # 登録を頼まれたのに試しもしなかった（試して失敗したなら、投稿でそう伝えている）
+        tried = any(c["function"]["name"] == "create_reminder" for m in messages[base_len:] for c in m.get("tool_calls") or [])
+        forgot = bool(signals.TASK_REGISTERS.search(instruction)) and not tried
+        if (claims_done(text) or forgot) and not ctx.scheduled and not ctx.recorded:
+            # 登録の報告は投稿しないので、登録し忘れても人は気づけない。登録させるか、事実どおりに書き直させる
+            log.warning("タスクが登録していないため、確かめ直させます（%s）: %s", "登録し忘れ" if forgot else "登録したと書いた", text[:100])
+            retry = [*messages[:base_len], *tool_results_note(messages[base_len:]),
+                     {"role": "system", "content": f"{TASK_CLAIM_NOTE}\n\n# 下書き\n{text}"}]
+            text = (await self._complete(retry, ctx, tools, kind="task", think=True)).strip()
+            if claims_done(text) and not ctx.scheduled and not ctx.recorded:
+                log.warning("確かめ直させても登録しませんでした: %s", text[:100])
         # メンションは bot が付けるので、モデルが書いた「<@名前>」のような偽のメンションは取り除く
         text = re.sub(r"<@!?[^\d>][^>]*>\s*", "", text).strip()
         text, fixed = when_check.fix_weekdays(text, self.store.now().date())
         if fixed:
             log.warning("タスクの結果の中の曜日を直しました: %s", "、".join(fixed))
-        if text in {"", "なし", "(空の応答)"}:
+        if text.strip("「」。 \n") in {"", "なし", "(空の応答)"}:  # 「なし。」のような書き方も、投稿しないとみなす
             text = ""
         # 記録・変更したクロスは、モデルが書いたかに関わらず必ず投稿に載せる（人が見て誤りを直せるように）
         return cross_changes_note(text, ctx.cross_changes) or None
