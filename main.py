@@ -33,6 +33,7 @@ from dotenv import load_dotenv
 from openai import APIStatusError, OpenAIError
 
 import mentions
+from api import EmptyResponse
 from llm import BURST_GAP, DeepSeek, LLMConfig, Plan, history_window
 from prompts import load_profile
 from store import WEEKDAYS_JA, LoggedMessage, Rule, Store, space_id
@@ -144,6 +145,7 @@ class ChannelState:
     active_until: float = 0.0
     session_start: int | None = None  # 今の会話が始まった時刻（UNIX 時間）。会話中でなければ None
     history_from: int | None = None  # DeepSeek に渡す履歴の最初の発言の ID
+    thinking: bool = False  # 今の会話で thinking を使ったか。使ったら、会話が終わるまでオンのままにする（generate()）
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # 前の発言への返事にまとめて答えた発言の ID（その発言の順番が来ても、もう一度は返事をしない）
     answered: set[int] = field(default_factory=set)
@@ -221,6 +223,8 @@ def describe_api_error(e: Exception) -> str:
             429: "リクエストが多すぎます。少し待ってから送ってください。",
         }
         return f"エラーが起きました（{e.status_code}）。{reasons.get(e.status_code, 'しばらくしてからもう一度試してください。')}"
+    if isinstance(e, EmptyResponse):
+        return "エラーが起きました。DeepSeek から中身のない応答が続きました。少し待ってからもう一度送ってください。"
     return "エラーが起きました。DeepSeek API に接続できませんでした。"
 
 
@@ -551,14 +555,15 @@ class OniyaBot(discord.Client):
             text += "\n[画像の内容]\n" + images
         posted_at = self.store.fmt(int(message.created_at.timestamp())) or ""
         author = message.author.display_name
-        try:
-            items, events = await asyncio.gather(
-                self.deepseek.extract_benefits(text, author=author, posted_at=posted_at),
-                self.deepseek.extract_cross_events(text, author=author, posted_at=posted_at),
-            )
-        except OpenAIError:
-            log.exception("報告の読み取りに失敗しました")
-            return
+        got = await asyncio.gather(
+            self.deepseek.extract_benefits(text, author=author, posted_at=posted_at),
+            self.deepseek.extract_cross_events(text, author=author, posted_at=posted_at),
+            return_exceptions=True,  # 片方が読めなくても、読めた方は記録する
+        )
+        failed = [e for e in got if isinstance(e, BaseException)]
+        for e in failed:
+            log.error("報告の読み取りに失敗しました message=%s", message.id, exc_info=e)
+        items, events = ([] if isinstance(r, BaseException) else r for r in got)
         for item in items:
             try:
                 code = normalize_code(item["code"]) if item.get("code") else None
@@ -578,9 +583,10 @@ class OniyaBot(discord.Client):
             whens = schedule_benefit_reminders(self.store, message.guild.id, bid, fallback_channel=None)
             log.info("優待を登録しました id=%s %s %s 期限=%s リマインダー=%s", bid, item["company"], item["content"], expires, whens)
         recorded = await self.apply_cross_events(message, events, remind=signals.asks_remind(message_text(message)))
-        if items or recorded:
+        # 記録したこと（✅）・読み取れなかったこと（⚠️）を投稿者に知らせる（権限がなければ何もしない）
+        for mark in ["✅"] * bool(items or recorded) + ["⚠️"] * bool(failed):
             try:
-                await message.add_reaction("✅")  # 記録したことを投稿者に知らせる（権限がなければ何もしない）
+                await message.add_reaction(mark)
             except discord.DiscordException:
                 pass
 
@@ -637,7 +643,13 @@ class OniyaBot(discord.Client):
         self, state: ChannelState, conversation: list[LoggedMessage], ctx: ToolContext, plan: Plan | None = None,
     ) -> str:
         try:
+            plan = plan or await self.deepseek.plan(conversation)
+            # thinking のオンとオフではキャッシュが別になり、切り替えるたびに会話の履歴を割引なしで送り直すことになる。
+            # 考える分の出力より高くつくので、一度オンにした会話はオンのまま続ける
+            if state.thinking and not plan.think:
+                plan.think, plan.why = True, "会話の途中なのでオンのまま"
             text = await self.deepseek.answer(conversation, ctx, plan=plan)
+            state.thinking = plan.think  # 前の答えへの指摘などで、answer() がオンにすることもある
         except OpenAIError as e:
             log.exception("DeepSeek API の呼び出しに失敗しました")
             return describe_api_error(e)
@@ -698,6 +710,7 @@ class OniyaBot(discord.Client):
         """会話を終え、内容を要約して記憶に残す。"""
         start, state.session_start = state.session_start, None
         state.active_until = 0.0
+        state.thinking = False
         if start is None:
             return
         session = self.store.recent_messages(channel_id, 80, since=start)

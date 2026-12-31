@@ -15,10 +15,11 @@ from datetime import datetime
 from typing import Any
 
 import aiohttp
-from openai import APIStatusError, AsyncOpenAI
+from openai import AsyncOpenAI, OpenAIError
 
 import signals
 import skills
+from api import complete
 from signals import asks_rule, asks_schedule, claims_done, promises_later
 from prompts import PROMPTS_DIR, Profile, load
 from store import LoggedMessage, Store
@@ -453,7 +454,8 @@ class DeepSeek:
         kwargs: dict[str, Any] = {}
         if tools:
             kwargs["tools"] = tools
-        res = await (self.beta if beta else self.client).chat.completions.create(
+        res = await complete(
+            self.beta if beta else self.client,
             model=self.cfg.model,
             messages=messages,
             max_tokens=self.cfg.max_tokens,
@@ -480,7 +482,8 @@ class DeepSeek:
         if quick is not None:
             return quick
         try:
-            res = await self.client.chat.completions.create(
+            res = await complete(
+                self.client,
                 model=self.cfg.model,
                 messages=[
                     {"role": "system", "content": load(PROMPTS_DIR / "PLAN.md", name=self.name)},
@@ -580,9 +583,15 @@ class DeepSeek:
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
                 tool_log.append(f"## {call.function.name}({call.function.arguments})\n{result}")
         else:
-            # 関数の呼び出しが上限回数まで続いた場合は、関数なしで答えさせる
-            log.warning("関数の呼び出しが %d 回続いたため、関数なしで答えさせます", self.cfg.max_tool_rounds)
-            choice = await self._create([*messages, {"role": "system", "content": FINAL_ANSWER_NOTE}], tools=None, kind=kind, think=think)
+            # 関数の呼び出しが上限回数まで続いた場合は、ここまでの結果で答えさせる。関数の一覧は会話より前に置かれるので、
+            # 外すとそこから後ろのキャッシュが全部外れ、6万トークンを割引なしで送り直すことになる。まず一覧を残したまま頼む
+            # （tool_choice="none" も、DeepSeek が一覧を外すので同じ）
+            log.warning("関数の呼び出しが %d 回続いたため、ここまでの結果で答えさせます", self.cfg.max_tool_rounds)
+            final = [*messages, {"role": "system", "content": FINAL_ANSWER_NOTE}]
+            choice = await self._create(final, tools=tools, kind=kind, think=think)
+            if choice.message.tool_calls:
+                log.warning("それでも関数を呼ぼうとしたため、関数なしで答えさせます")
+                choice = await self._create(final, tools=None, kind=kind, think=think)
 
         text = choice.message.content or ""
         if TOOL_MARKUP.search(text):
@@ -607,8 +616,8 @@ class DeepSeek:
                 cont = await self._create(
                     [*cont_base, {"role": "assistant", "content": text, "prefix": True}], tools=None, beta=True, kind=kind, think=think
                 )
-            except APIStatusError as e:
-                log.warning("続きの生成に失敗しました (%s): %s", e.status_code, e.message)
+            except OpenAIError as e:  # ここまでの答えは捨てずに送る
+                log.warning("続きの生成に失敗しました: %s", e)
                 break
             text += cont.message.content or ""
             finish = cont.finish_reason
@@ -629,7 +638,8 @@ class DeepSeek:
 
         proactive が True のチャンネルでは、邪魔になる場合以外は返事をする判定（JUDGE_PROACTIVE.md）を使う。
         """
-        res = await self.client.chat.completions.create(
+        res = await complete(
+            self.client,
             model=self.cfg.model,
             messages=[
                 {"role": "system", "content": load(PROMPTS_DIR / ("JUDGE_PROACTIVE.md" if proactive else "JUDGE.md"), name=self.name)},
@@ -649,7 +659,8 @@ class DeepSeek:
 
     async def summarize(self, conversation: list[LoggedMessage]) -> str | None:
         """会話を要約する。残す価値がなければ None を返す。"""
-        res = await self.client.chat.completions.create(
+        res = await complete(
+            self.client,
             model=self.cfg.model,
             messages=[
                 {"role": "system", "content": load(PROMPTS_DIR / "SUMMARY.md", name=self.name)},
@@ -668,7 +679,8 @@ class DeepSeek:
     ) -> str:
         """関数を使わない、短い生成（think=True のときだけ thinking を使う）。system は先頭から順にシステムの指示として送る。"""
         kwargs: dict[str, Any] = {"response_format": {"type": "json_object"}} if json_mode else {}
-        res = await self.client.chat.completions.create(
+        res = await complete(
+            self.client,
             model=self.cfg.model,
             messages=[*({"role": "system", "content": t} for t in system), {"role": "user", "content": user}],
             max_tokens=max_tokens,
@@ -704,8 +716,8 @@ class DeepSeek:
                 try:
                     out = await self._plain([system], "# 発言の記録（古い順）\n" + "\n".join(chunk),
                                             max_tokens=3000, kind="analyze")
-                except APIStatusError as e:
-                    log.warning("analyze: 区切り %d を読めませんでした: %s", i + 1, e.message)
+                except OpenAIError as e:
+                    log.warning("analyze: 区切り %d を読めませんでした: %s", i + 1, e)
                     return f"（{chunk[0][:18]}〜の区切りは読めませんでした）"
             return "" if out.strip() in {"", "なし"} else out.strip()
 

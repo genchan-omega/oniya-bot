@@ -16,6 +16,8 @@ from typing import Any
 import aiohttp
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, OpenAIError
 
+from api import EmptyResponse, complete
+
 log = logging.getLogger("oniya-bot.vision")
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
@@ -125,7 +127,7 @@ class Vision:
                 continue
             try:
                 got = await self._transcribe_with(reader, parts)
-            except (APITimeoutError, APIConnectionError) as e:
+            except (APITimeoutError, APIConnectionError, EmptyResponse) as e:
                 log.warning("画像の読み取りに失敗しました model=%s: %s", reader.model, type(e).__name__)
                 continue
             except APIStatusError as e:
@@ -150,7 +152,8 @@ class Vision:
         text = ""
         for n in range(1, MAX_PARTS + 1):
             try:
-                res = await reader.client.chat.completions.create(
+                res = await complete(
+                    reader.client, waits=(),  # 中身がなければ、待たずに次のモデルで読む
                     model=reader.model, messages=messages, max_tokens=MAX_OUTPUT_TOKENS, **reader.extra,
                 )
             except OpenAIError:

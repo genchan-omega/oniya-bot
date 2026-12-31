@@ -52,6 +52,11 @@ class Transcribe(unittest.TestCase):
         self.assertEqual((result.text, result.complete), ("注文6件", True))
         self.assertEqual(asked, [("a", ["user"], vision.MAX_OUTPUT_TOKENS)])
 
+    def test_empty_response_goes_to_the_next_model(self):
+        result, asked = run({"a": [None], "b": [reply("注文6件")]})
+        self.assertEqual(result.text, "注文6件")
+        self.assertEqual([m for m, *_ in asked], ["a", "b"])  # 同じ会社の次のモデルも試す
+
     def test_cut_output_is_continued_in_parts(self):
         result, asked = run({"a": [reply("注文0676 信用新規", "length"), reply("売建 100株\n注文0677 現物買付")]})
         self.assertEqual((result.text, result.complete), ("注文0676 信用新規売建 100株\n注文0677 現物買付", True))
