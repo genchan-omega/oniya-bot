@@ -37,8 +37,8 @@ RESULT_MAX_CHARS = 16000  # 関数の結果としてモデルに渡す最大文�
 BENEFIT_REMIND_DAYS = (14, 3)  # 優待の有効期限の何日前にリマインドするか
 BENEFIT_REMIND_HOUR = 9
 CROSS_REMIND_HOUR = 8  # 権利付最終日・権利落ち日のリマインドの時刻（寄り付き前）
-CROSS_OVERDUE_DAYS = 60  # 権利落ち日をこの日数以内に過ぎた open のクロスは、現渡しの報告がまだだと知らせる
-CROSS_ASK_AGAIN_DAYS = 7  # 見回りのタスクで「現渡しの報告がまだ」と知らせてから、もう一度知らせるまでの日数
+CROSS_OVERDUE_DAYS = 60  # 権利落ち日をこの日数以内に過ぎたクロスを open で記録したら、次の朝に一度だけ現渡しを確かめる
+CROSS_ASK_FROM_HOUR = 16  # 権利付最終日に「現渡しの報告がまだ」と知らせ始める時刻（現渡しを出せるのは16:00を過ぎてから）
 # 「気にかけること」の声かけ（後から bot が本人に「どうだった？」と聞く）を使うか。2026-12-21 に持ち主の判断で止めた
 # （リマインダーの文の「25日」を数えずに「明日の判定」と書くなど、確かめずに書く一言が誤りのもとになったため）。
 # False の間は、関数の一覧から声かけの関数と follow_up を外し、自動の登録・送信・/checkin も行わない
@@ -1619,18 +1619,19 @@ def find_cross(rows: list[Any], broker: Any, shares: int | None, *, strict: bool
 
 
 def overdue_line(store: Store, guild_id: int) -> str:
-    """権利落ち日を過ぎたのに現渡しの報告がないクロスを、1行で知らせる文。なければ空。
-    書いたものは知らせた日を残し、CROSS_ASK_AGAIN_DAYS 日たつまでは繰り返さない。"""
-    today = store.now().date()
+    """現渡しの報告がないクロスを、1行で知らせる文。なければ空。
+    知らせるのは権利付最終日の夜と翌営業日（権利落ち日）の2回だけ（持ち主の決定、2027-01-01）。
+    その後も open のままなのは、通年で持つなど、わざとのことがある。同じ日に2回は知らせない。"""
+    now = store.now()
+    today = now.date().isoformat()
     people: dict[str, list[str]] = {}
     for r in store.list_crosses(guild_id, statuses=("open",)):
-        if not 0 < (today - date.fromisoformat(r["ex_date"])).days <= CROSS_OVERDUE_DAYS:
-            continue
-        if r["asked_on"] and (today - date.fromisoformat(r["asked_on"])).days < CROSS_ASK_AGAIN_DAYS:
+        evening = today == r["last_cum_date"] and now.hour >= CROSS_ASK_FROM_HOUR
+        if not (evening or today == r["ex_date"]) or r["asked_on"] == today:
             continue
         name = f"{r['company']}({r['code']})" if r["company"] else r["code"]
         people.setdefault(r["user_name"], []).append(name + (f" {r['shares']}株" if r["shares"] else ""))
-        store.update_cross(guild_id, r["id"], asked_on=today.isoformat())
+        store.update_cross(guild_id, r["id"], asked_on=today)
     if not people:
         return ""
     return "⚠️ 現渡しの報告がまだ: " + " / ".join(f"〈{user}〉{'、'.join(names)}" for user, names in people.items())

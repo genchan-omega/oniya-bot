@@ -4,7 +4,7 @@ import json
 import sqlite3
 import types
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import main
 import tools
@@ -125,10 +125,13 @@ class CloseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.list_crosses(1)[0]["status"], "open")
 
     # ---- 報告忘れ ----
-    def overdue_cross(self, days=1, **kw):
-        ex = (self.today - timedelta(days=days)).isoformat()
+    def held_cross(self, **kw):
+        """権利付最終日が金曜（2027-01-29）、権利落ち日が翌週の月曜（2027-02-01）のクロス。"""
         return self.store.add_cross(guild_id=1, user_id=7, user_name="たけし", code="4755", company="楽天グループ", shares=100,
-                                    record_date=ex, last_cum_date=ex, ex_date=ex, **kw)
+                                    record_date="2027-02-02", last_cum_date="2027-01-29", ex_date="2027-02-01", **kw)
+
+    def at(self, text):
+        self.store.now = lambda: datetime.fromisoformat(text).replace(tzinfo=TZ)
 
     async def patrol(self, instruction, reply="なし"):
         ds = llm.DeepSeek("dummy", self.store, llm.LLMConfig(), load_profile("oniya"))
@@ -140,21 +143,31 @@ class CloseTest(unittest.IsolatedAsyncioTestCase):
         ds._create = create
         return await ds.run_task(self.ctx(in_task=True), instruction=instruction, owner="たけし", registered_at=0, repeat="毎日 21:00")
 
-    async def test_patrol_asks_once_a_week(self):
-        cid = self.overdue_cross()
+    async def test_patrol_asks_only_twice(self):
+        self.held_cross()
         look = "「報告する場」チャンネルを cross-status の手順で確認する"
-        self.assertEqual(await self.patrol(look), "⚠️ 現渡しの報告がまだ: 〈たけし〉楽天グループ(4755) 100株")
-        self.assertIsNone(await self.patrol(look))  # 翌日以降も毎日は言わない
-        self.store.update_cross(1, cid, asked_on=(self.today - timedelta(days=7)).isoformat())
-        self.assertIn("楽天グループ", await self.patrol(look))
+        asked = []
+        for day in range(28, 28 + 70):  # 権利付最終日の前日から70日間、毎晩21:00に見回る
+            when = (datetime(2027, 1, 1, 21) + timedelta(days=day - 1)).isoformat()
+            self.at(when)
+            if line := tools.overdue_line(self.store, 1):
+                asked.append((when[:10], line))
+        line = "⚠️ 現渡しの報告がまだ: 〈たけし〉楽天グループ(4755) 100株"
+        self.assertEqual(asked, [("2027-01-29", line), ("2027-02-01", line)])
+        self.store.update_cross(1, 1, asked_on=None)
+        self.at("2027-02-01T21:00")
+        self.assertEqual(await self.patrol(look), line)
+        self.assertIsNone(await self.patrol(look))  # 同じ日に2回は言わない
 
-    async def test_only_overdue_open_crosses_and_only_in_the_patrol(self):
-        self.overdue_cross(days=0)  # 権利落ち日の当日は、まだ言わない
-        self.overdue_cross(status="closed")
-        self.overdue_cross(days=tools.CROSS_OVERDUE_DAYS + 1)
+    async def test_only_open_crosses_and_only_in_the_patrol(self):
+        for status in ("closed", "cancelled", "planned"):
+            self.held_cross(status=status)
+        self.at("2027-02-01T21:00")
         self.assertEqual(tools.overdue_line(self.store, 1), "")
-        self.overdue_cross()
+        self.held_cross()
         self.assertIsNone(await self.patrol("今日の相場を3行で投稿する"))
+        self.at("2027-01-29T15:59")  # まだ現渡しを出せない時刻
+        self.assertEqual(tools.overdue_line(self.store, 1), "")
 
     def test_old_database_gets_the_new_columns(self):
         path = TMP / "old-crosses.db"

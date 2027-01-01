@@ -619,7 +619,7 @@ class OniyaBot(discord.Client):
                     shares = int(e["shares"]) if str(e.get("shares") or "").isdigit() else None
                     try:
                         target = find_cross(group, e.get("broker"), shares)
-                    except ValueError as err:  # 違う方を閉じるより、残しておく（権利落ち日の後に「報告がまだ」と知らせる）
+                    except ValueError as err:  # 違う方を閉じるより、残しておく（権利付最終日の夜と権利落ち日に「報告がまだ」と知らせる）
                         log.warning("現渡しの報告がどのクロスか決められず、記録を変えていません: %s %s %s", name, code, err)
                         continue
                     change = {"id": target["id"], "status": "closed", "on_date": day, **({"shares": shares} if shares else {})}
