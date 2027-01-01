@@ -4,9 +4,7 @@ import asyncio
 import unittest
 from types import SimpleNamespace
 
-from tests.support import TMP  # noqa: F401（DATA_DIR を一時フォルダに向けるため、先に読み込む）
-
-import vision
+from oniya_bot.ai import vision
 
 
 def reply(text, finish="stop"):

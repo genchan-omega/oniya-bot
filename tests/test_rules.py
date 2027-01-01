@@ -5,10 +5,11 @@ import re
 import unittest
 from pathlib import Path
 
-import llm
-import main
-import tools
-from prompts import PROMPTS_DIR, load, load_profile
+from oniya_bot.ai.llm import DeepSeek, LLMConfig
+from oniya_bot.ai.planning import Plan
+from oniya_bot.ai.prompts import PROMPTS_DIR, load, load_profile
+from oniya_bot.discord_app import schedule
+from oniya_bot.tools.context import ToolContext
 from tests.support import msg, new_store
 from tests.test_tasks import calls, says
 
@@ -16,9 +17,9 @@ from tests.test_tasks import calls, says
 class RulesTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = new_store(f"rules-{self._testMethodName}.db")
-        self.ds = llm.DeepSeek("dummy", self.store, llm.LLMConfig(), load_profile("oniya"))
+        self.ds = DeepSeek("dummy", self.store, LLMConfig(), load_profile("oniya"))
         self.addAsyncCleanup(self.ds.tools.close)
-        self.ctx = tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし", participants={"たけし": 7})
+        self.ctx = ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし", participants={"たけし": 7})
 
     async def ask(self, said, *choices):
         """said への返事を作らせ、(返事, 渡した文章, thinking) を返す。"""
@@ -31,7 +32,7 @@ class RulesTest(unittest.IsolatedAsyncioTestCase):
 
         left = list(choices)
         self.ds._create = create
-        text = await self.ds.answer([msg(said)], self.ctx, plan=llm.Plan(False))
+        text = await self.ds.answer([msg(said)], self.ctx, plan=Plan(False))
         self.assertEqual(left, [])
         return text, sent["messages"], sent["think"]
 
@@ -65,7 +66,7 @@ class RulesTest(unittest.IsolatedAsyncioTestCase):
     def test_limits_cover_what_the_program_writes(self):
         """プログラムが付ける文が一覧にないと、守れない約束をする。"""
         limits = load(PROMPTS_DIR / "LIMITS.md")
-        source = Path(main.__file__).read_text(encoding="utf-8")
+        source = Path(schedule.__file__).read_text(encoding="utf-8")
         labels = re.search(r'label = "(.+?)" if row\["rule"\] else "(.+?)"', source).groups()
         for label in labels:
             self.assertIn(f"⏰ {label}:", limits)

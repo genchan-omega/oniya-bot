@@ -16,7 +16,7 @@ StartLimitBurst=10
 Type=simple
 User=@USER@
 WorkingDirectory=@DIR@
-# .env はリポジトリのフォルダのものを main.py が読む。データは DATA_DIR（既定は @DIR@/data）
+# .env はリポジトリのフォルダのものを oniya_bot/config.py が読む。データは DATA_DIR（既定は @DIR@/data）
 Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1
 ExecStart=@UV@ run --frozen --no-dev python main.py

@@ -1,4 +1,4 @@
-"""手元から記録を直す入口（web.py の /edit と edit.py）。Cloudflare の署名は手元で作った鍵でまねる。外にはつながない。"""
+"""手元から記録を直す入口（dashboard/edit.py と cli/edit.py）。Cloudflare の署名は手元で作った鍵でまねる。外にはつながない。"""
 
 import asyncio
 import json
@@ -12,10 +12,9 @@ import jwt
 from aiohttp import web as aioweb
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-import edit
-import peek
-import tools
-import web
+from cli import edit, peek
+from oniya_bot.dashboard.server import Dashboard
+from oniya_bot.tools.runner import ToolRunner
 from tests.support import new_store
 
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -29,7 +28,7 @@ class EditTest(unittest.IsolatedAsyncioTestCase):
         self.store.set_note(1, 7, "たけし", None)
         self.store.set_note(1, 8, "はなこ", None)
         self.store.db.execute("INSERT INTO channel_settings (guild_id, channel_id, home) VALUES (1, 5, 1)")
-        runner = tools.ToolRunner("", self.store)
+        runner = ToolRunner("", self.store)
 
         async def no_data(code):  # 銘柄データはネットに取りに行かない
             raise RuntimeError("offline")
@@ -47,11 +46,11 @@ class EditTest(unittest.IsolatedAsyncioTestCase):
         self.record = (self.store.now().date() + timedelta(days=40)).isoformat()
 
     async def serve(self, edit_client_id, claims=EDITOR, **env):
-        """claims の人・鍵が Cloudflare Access を通ってきたことにして、本物の web.py を動かす。"""
+        """claims の人・鍵が Cloudflare Access を通ってきたことにして、本物のダッシュボード を動かす。"""
         names = {"CF_ACCESS_TEAM_DOMAIN": TEAM, "CF_ACCESS_AUD": AUD, "DASHBOARD_EDIT_CLIENT_ID": edit_client_id,
                  "DASHBOARD_INSECURE": "", **env}
         with mock.patch.dict("os.environ", names):
-            board = web.Dashboard(self.bot)
+            board = Dashboard(self.bot)
         board.avatar_checked = float("inf")
         board.jwks = types.SimpleNamespace(get_signing_key_from_jwt=lambda token: types.SimpleNamespace(key=KEY.public_key()))
         token = jwt.encode({"aud": [AUD], "iss": f"https://{TEAM}", "exp": int(time.time()) + 60, **claims}, KEY, algorithm="RS256")

@@ -1,5 +1,5 @@
 <!--
-道具（関数）の使い方の決まり。関数の一覧と各関数の説明は tools.py の TOOL_DEFS にあり、API の tools として別に送る。
+道具（関数）の使い方の決まり。関数の一覧と各関数の説明は oniya_bot/tools/definitions.py の TOOL_DEFS にあり、API の tools として別に送る。
 返事のたびに変わる内容はここに書かない。
 -->
 

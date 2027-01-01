@@ -1,4 +1,4 @@
-"""手元からダッシュボードを読むコマンド（peek.py）。本物の web.py を手元で動かして読む。外にはつながない。"""
+"""手元からダッシュボードを読むコマンド（cli/peek.py）。本物のダッシュボードを手元で動かして読む。外にはつながない。"""
 
 import asyncio
 import types
@@ -7,8 +7,8 @@ from unittest import mock
 
 from aiohttp import web as aioweb
 
-import peek
-import web
+from cli import peek
+from oniya_bot.dashboard.server import Dashboard
 from tests.support import new_store
 
 
@@ -25,7 +25,7 @@ class PeekTest(unittest.IsolatedAsyncioTestCase):
         self.store = new_store(f"peek-{self._testMethodName}.db")
         bot = types.SimpleNamespace(user=None, latency=float("nan"), deepseek=types.SimpleNamespace(name="おにや"), store=self.store)
         with mock.patch.dict("os.environ", {"DASHBOARD_INSECURE": "true"}):
-            board = web.Dashboard(bot)
+            board = Dashboard(bot)
         board.avatar_checked = float("inf")  # Discord にアイコンを聞きに行かない
         return await self.serve(board.app)
 

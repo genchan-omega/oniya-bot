@@ -3,10 +3,9 @@
 import time
 import unittest
 
+from oniya_bot.discord_app.text import balance_status, format_reminder_list
+from oniya_bot.storage.models import Rule
 from tests.support import new_store
-
-import main
-from store import Rule
 
 
 class ReminderList(unittest.TestCase):
@@ -26,7 +25,7 @@ class ReminderList(unittest.TestCase):
         self.assertEqual([r["id"] for r in rows], [self.sooner, self.later])
 
     def test_format(self):
-        text = "\n".join(main.format_reminder_list(self.store.upcoming_reminders(1), self.store))
+        text = "\n".join(format_reminder_list(self.store.upcoming_reminders(1), self.store))
         self.assertIn("毎週月・火・水・木・金曜 08:30、その時刻に調べて動く", text)
         self.assertIn("現渡を忘れずに 大引けまで", text)  # 改行は1行にまとめる
         self.assertIn("…", text)  # 長い文章は省く
@@ -44,11 +43,11 @@ class BalanceStatus(unittest.TestCase):
 
     def test_usd(self):
         data = {"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "0.08"}]}
-        self.assertEqual(main.balance_status(data), "Balance: $0.08")
+        self.assertEqual(balance_status(data), "Balance: $0.08")
 
     def test_other_currency(self):
         data = {"is_available": False, "balance_infos": [{"currency": "CNY", "total_balance": "12.5"}]}
-        self.assertEqual(main.balance_status(data), "Balance: 12.50 CNY")
+        self.assertEqual(balance_status(data), "Balance: 12.50 CNY")
 
     def test_nothing_when_not_fetched(self):
-        self.assertIsNone(main.balance_status(None))
+        self.assertIsNone(balance_status(None))

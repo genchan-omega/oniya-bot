@@ -5,13 +5,16 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.support import new_store
-
 import discord
-import llm
-import main
-from prompts import load_profile
-from vision import Vision
+
+from oniya_bot.ai.llm import DeepSeek, LLMConfig
+from oniya_bot.ai.planning import Plan
+from oniya_bot.ai.prompts import load_profile
+from oniya_bot.ai.vision import Vision
+from oniya_bot.app import create_bot
+from oniya_bot.discord_app import events
+from oniya_bot.discord_app.client import OniyaBot
+from tests.support import new_store
 
 BOT_USER = SimpleNamespace(id=999, name="oniya", display_name="おにや")
 
@@ -19,13 +22,13 @@ BOT_USER = SimpleNamespace(id=999, name="oniya", display_name="おにや")
 class DirectMessage(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = new_store(f"dm-{self._testMethodName}.db")
-        ds = llm.DeepSeek("dummy", self.store, llm.LLMConfig(), load_profile("oniya"))
-        self.bot = main.create_bot(ds, self.store, mock.Mock(spec=Vision, enabled=False))
+        ds = DeepSeek("dummy", self.store, LLMConfig(), load_profile("oniya"))
+        self.bot = create_bot(ds, self.store, mock.Mock(spec=Vision, enabled=False))
         self.addAsyncCleanup(ds.tools.close)
         self.bot.respond, self.bot.backfill = mock.AsyncMock(), mock.AsyncMock()
-        ds.should_reply = mock.AsyncMock(return_value=(False, False, llm.Plan(False)))
-        for p in (mock.patch.object(main.OniyaBot, "user", BOT_USER), mock.patch.object(main, "JUDGE_DELAY", 0),
-                  mock.patch.object(main, "REPLY_MODE", "auto"), mock.patch.object(self.bot, "can_speak", return_value=True)):
+        ds.should_reply = mock.AsyncMock(return_value=(False, False, Plan(False)))
+        for p in (mock.patch.object(OniyaBot, "user", BOT_USER), mock.patch.object(events, "JUDGE_DELAY", 0),
+                  mock.patch.object(events, "REPLY_MODE", "auto"), mock.patch.object(self.bot, "can_speak", return_value=True)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -56,8 +59,8 @@ class DirectMessage(unittest.IsolatedAsyncioTestCase):
         self.bot.respond.assert_not_awaited()
         self.bot.deepseek.should_reply.assert_not_awaited()
 
-    async def test_quiet_works_in_dm(self):
-        self.store.set_muted_until(-50, int(datetime.now().timestamp()) + 600)
+    async def test_mute_works_in_dm(self):
+        self.store.set_muted(-50, True)
         await self.say("今日の日経どう？", mid=5)
         self.bot.respond.assert_not_awaited()
 

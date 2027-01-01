@@ -1,41 +1,43 @@
 """DM は相手ごとに別の場所として扱い、ある人の記憶・リマインダー・設定が他の人の DM に出ない。"""
 
-import asyncio
 import json
 import sqlite3
 import time
 import unittest
-from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.support import TMP, TZ, new_store
-
 import discord
-import llm
-import main
-import tools
-from prompts import load_profile
-from store import SCHEMA, Store, space_id
-from vision import Vision
+
+from oniya_bot.ai.llm import DeepSeek, LLMConfig
+from oniya_bot.ai.prompts import load_profile
+from oniya_bot.ai.vision import Vision
+from oniya_bot.app import create_bot
+from oniya_bot.discord_app.command_texts import COMMANDS
+from oniya_bot.discord_app.text import space_of
+from oniya_bot.storage.models import space_id
+from oniya_bot.storage.schema import SCHEMA
+from oniya_bot.storage.store import Store
+from oniya_bot.tools.context import ToolContext
+from tests.support import TMP, TZ, new_store
 
 # たけし（7）の DM は 50、はなこ（8）の DM は 51
 A, B = space_id(None, 50), space_id(None, 51)
 LATER = int(time.time()) + 86400
 
 
-def ctx(space: int, channel: int, user: int, name: str) -> tools.ToolContext:
-    return tools.ToolContext(guild_id=space, channel_id=channel, user_id=user, user_name=name, participants={name: user})
+def ctx(space: int, channel: int, user: int, name: str) -> ToolContext:
+    return ToolContext(guild_id=space, channel_id=channel, user_id=user, user_name=name, participants={name: user})
 
 
 class Spaces(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = new_store(f"spaces-{self._testMethodName}.db")
-        self.ds = llm.DeepSeek("dummy", self.store, llm.LLMConfig(), load_profile("oniya"))
+        self.ds = DeepSeek("dummy", self.store, LLMConfig(), load_profile("oniya"))
         self.addAsyncCleanup(self.ds.tools.close)
         self.a, self.b = ctx(A, 50, 7, "たけし"), ctx(B, 51, 8, "はなこ")
 
-    async def call(self, name: str, args: dict, c: tools.ToolContext):
+    async def call(self, name: str, args: dict, c: ToolContext):
         return await getattr(self.ds.tools, f"_t_{name}")(args, c)
 
     def test_numbers_do_not_collide(self):
@@ -50,7 +52,7 @@ class Spaces(unittest.IsolatedAsyncioTestCase):
         s.set_note(A, 7, "たけし", "ひみつのノート")
         rid = s.add_reminder(guild_id=A, channel_id=50, user_id=7, text="ひみつの予定", due_at=LATER, rule=None, mention_user=False)
         s.watch(A, 7, "7203", "ひみつの監視")
-        s.set_muted_until(A, LATER)
+        s.set_muted(A, True)
         self.assertEqual(self.ds.server_prompt(self.a).count("ひみつ"), 4)
         self.assertNotIn("ひみつ", self.ds.server_prompt(self.b) or "")
         # はなこの DM に、たけしが参加者として紛れても出ない
@@ -59,7 +61,7 @@ class Spaces(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s.upcoming_reminders(B), [])
         self.assertFalse(s.cancel_reminder(B, rid))
         self.assertEqual(s.list_watchlist(B), [])
-        self.assertIsNone(s.muted_until(B))
+        self.assertFalse(s.is_muted(B))
         for table in ("reminders", "watchlist"):
             self.assertEqual(s.query_readonly(B, f"SELECT * FROM {table}")["rows"], [])
             self.assertEqual(len(s.query_readonly(A, f"SELECT * FROM {table}")["rows"]), 1)
@@ -71,7 +73,7 @@ class Spaces(unittest.IsolatedAsyncioTestCase):
     async def test_night_tidy_covers_dms(self):
         self.store.add_memory(A, "fact", "覚えたこと", 7)
         self.store.add_memory(B, "fact", "昔のこと", 8, created_at=1)
-        bot = main.create_bot(self.ds, self.store, mock.Mock(spec=Vision, enabled=False))
+        bot = create_bot(self.ds, self.store, mock.Mock(spec=Vision, enabled=False))
         self.ds.tidy_memories = mock.AsyncMock(return_value=[])
         await bot.tidy_memories(int(time.time()))
         self.ds.tidy_memories.assert_awaited_once_with(A)
@@ -79,18 +81,18 @@ class Spaces(unittest.IsolatedAsyncioTestCase):
     async def test_message_and_command_use_the_same_number(self):
         message = SimpleNamespace(guild=None, channel=SimpleNamespace(id=50))
         command = mock.Mock(spec=discord.Interaction, guild_id=None, channel_id=50)
-        self.assertEqual({main.space_of(message), main.space_of(command)}, {A})
-        self.assertEqual(main.space_of(mock.Mock(spec=discord.Interaction, guild_id=9, channel_id=50)), 9)
+        self.assertEqual({space_of(message), space_of(command)}, {A})
+        self.assertEqual(space_of(mock.Mock(spec=discord.Interaction, guild_id=9, channel_id=50)), 9)
 
     async def test_reminders_command_lists_only_this_dm(self):
         for space, cid, uid, text in ((A, 50, 7, "たけしの予定"), (B, 51, 8, "はなこの予定")):
             self.store.add_reminder(guild_id=space, channel_id=cid, user_id=uid, text=text, due_at=LATER, rule=None, mention_user=False)
-        bot = main.create_bot(self.ds, self.store, mock.Mock(spec=Vision, enabled=False))
+        bot = create_bot(self.ds, self.store, mock.Mock(spec=Vision, enabled=False))
         self.ds.say = mock.AsyncMock(return_value="一覧だ")
         it = mock.Mock(spec=discord.Interaction, guild_id=None, channel_id=51)
         it.user = SimpleNamespace(id=8, name="hanako", display_name="はなこ")
         it.response.defer, it.followup.send = mock.AsyncMock(), mock.AsyncMock()
-        await bot.tree.get_command("reminders").callback(it)
+        await bot.tree.get_command(COMMANDS["reminders"]["name"]).callback(it)
         sent = "".join(c.args[0] for c in it.followup.send.await_args_list)
         self.assertIn("はなこの予定", sent)
         self.assertNotIn("たけしの予定", sent)

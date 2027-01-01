@@ -3,9 +3,9 @@
 import unittest
 from types import SimpleNamespace
 
-import llm
-import tools
-from prompts import load_profile
+from oniya_bot.ai.llm import DeepSeek, LLMConfig
+from oniya_bot.ai.prompts import load_profile
+from oniya_bot.tools.context import ToolContext
 from tests.support import new_store
 
 
@@ -25,7 +25,7 @@ class TaskRunTest(unittest.IsolatedAsyncioTestCase):
 
     async def run_task(self, instruction, choices, *, works=True):
         store = new_store("tasks.db")
-        ds = llm.DeepSeek("dummy", store, llm.LLMConfig(), load_profile("oniya"))
+        ds = DeepSeek("dummy", store, LLMConfig(), load_profile("oniya"))
         self.addAsyncCleanup(ds.tools.close)
         self.asked = 0
         left = list(choices)
@@ -40,7 +40,7 @@ class TaskRunTest(unittest.IsolatedAsyncioTestCase):
             return "{}"
 
         ds._create, ds.tools.run = create, run
-        ctx = tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし", in_task=True)
+        ctx = ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし", in_task=True)
         text = await ds.run_task(ctx, instruction=instruction, owner="たけし", registered_at=0, repeat="毎月1日")
         self.assertEqual(left, [])
         return text, ctx

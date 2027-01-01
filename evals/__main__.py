@@ -23,24 +23,27 @@ from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv(ROOT / ".env")
 
-import main  # noqa: E402
-import tools  # noqa: E402
 from evals.cases import BOT, CASES, Case  # noqa: E402
-from llm import DeepSeek, Plan  # noqa: E402
-from prompts import load_profile  # noqa: E402
-from store import LoggedMessage, Store  # noqa: E402
+from oniya_bot.ai.llm import DeepSeek  # noqa: E402
+from oniya_bot.ai.planning import Plan  # noqa: E402
+from oniya_bot.ai.prompts import load_profile  # noqa: E402
+from oniya_bot.app import load_llm_config  # noqa: E402
+from oniya_bot.config import TZ  # noqa: E402
+from oniya_bot.storage.models import LoggedMessage  # noqa: E402
+from oniya_bot.storage.store import Store  # noqa: E402
+from oniya_bot.tools.context import ToolContext  # noqa: E402
 
 GUILD, USER, BOT_ID = 1, 301, 999
 
 
 class Runner:
     def __init__(self) -> None:
-        self.store = Store(Path(os.environ["DATA_DIR"]) / "eval.db", main.TZ)
-        self.ds = DeepSeek(os.environ["DEEPSEEK_API_KEY"], self.store, main.load_llm_config(), load_profile("oniya"))
+        self.store = Store(Path(os.environ["DATA_DIR"]) / "eval.db", TZ)
+        self.ds = DeepSeek(os.environ["DEEPSEEK_API_KEY"], self.store, load_llm_config(), load_profile("oniya"))
         self.calls: list[str] = []
         run = self.ds.tools.run
 
-        async def recording(name: str, arguments: str, ctx: tools.ToolContext) -> str:
+        async def recording(name: str, arguments: str, ctx: ToolContext) -> str:
             self.calls.append(name)
             return await run(name, arguments, ctx)
 
@@ -63,7 +66,7 @@ class Runner:
         for i, (who, text) in enumerate(lines):
             self.log(who, text, now - (len(lines) - i) * 20)
         conversation = self.store.recent_messages(self.channel, 50)
-        ctx = tools.ToolContext(guild_id=GUILD, channel_id=self.channel, user_id=USER, user_name=case.user,
+        ctx = ToolContext(guild_id=GUILD, channel_id=self.channel, user_id=USER, user_name=case.user,
                                 participants={case.user: USER})
         self.calls = []
         for table in ("memories", "crosses"):  # 前の回・前のケースで覚えたことを残さない
@@ -87,7 +90,7 @@ def previous_result() -> dict | None:
 async def run(selected: list[Case], runs: int | None) -> int:
     runner = Runner()
     before = {c["name"]: c for c in (previous_result() or {}).get("cases", [])}
-    report = {"at": datetime.now(main.TZ).isoformat(timespec="seconds"), "model": runner.ds.cfg.model, "cases": []}
+    report = {"at": datetime.now(TZ).isoformat(timespec="seconds"), "model": runner.ds.cfg.model, "cases": []}
     failed = 0
     try:
         for case in selected:
@@ -114,7 +117,7 @@ async def run(selected: list[Case], runs: int | None) -> int:
     finally:
         await runner.ds.tools.close()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    out = RESULTS_DIR / f"{datetime.now(main.TZ):%Y%m%d-%H%M%S}.json"
+    out = RESULTS_DIR / f"{datetime.now(TZ):%Y%m%d-%H%M%S}.json"
     out.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"\n{len(selected) - failed}/{len(selected)} 件合格。結果: {out.relative_to(ROOT)}")
     return 1 if failed else 0

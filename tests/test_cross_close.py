@@ -6,19 +6,21 @@ import types
 import unittest
 from datetime import datetime, timedelta
 
-import main
-import tools
-from store import Store
+from oniya_bot.ai.llm import DeepSeek, LLMConfig
+from oniya_bot.ai.prompts import load_profile
+from oniya_bot.discord_app.client import OniyaBot
+from oniya_bot.storage.store import Store
+from oniya_bot.tools.context import ToolContext
+from oniya_bot.tools.crosses import overdue_line
+from oniya_bot.tools.runner import ToolRunner
 from tests.support import TMP, TZ, new_store
 from tests.test_tasks import says
-import llm
-from prompts import load_profile
 
 
 class CloseTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = new_store(f"close-{self._testMethodName}.db")
-        self.runner = tools.ToolRunner("", self.store)
+        self.runner = ToolRunner("", self.store)
 
         async def no_data(code):  # 銘柄データはネットに取りに行かない
             raise RuntimeError("offline")
@@ -28,7 +30,7 @@ class CloseTest(unittest.IsolatedAsyncioTestCase):
         self.record = (self.today + timedelta(days=40)).isoformat()
 
     def ctx(self, **kw):
-        return tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし", participants={"たけし": 7}, **kw)
+        return ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし", participants={"たけし": 7}, **kw)
 
     async def call(self, name, ctx=None, **a):
         return json.loads(await self.runner.run(name, json.dumps(a), ctx or self.ctx()))
@@ -43,7 +45,7 @@ class CloseTest(unittest.IsolatedAsyncioTestCase):
             guild=types.SimpleNamespace(id=1), author=types.SimpleNamespace(id=7, display_name="たけし"),
             channel=types.SimpleNamespace(id=1), created_at=self.store.now(),
         )
-        return await main.OniyaBot.apply_cross_events(bot, message, [{"code": "4755", **event}])
+        return await OniyaBot.apply_cross_events(bot, message, [{"code": "4755", **event}])
 
     def rows(self):
         return sorted((r["broker"], r["shares"], r["status"]) for r in self.store.list_crosses(1, statuses=None))
@@ -134,7 +136,7 @@ class CloseTest(unittest.IsolatedAsyncioTestCase):
         self.store.now = lambda: datetime.fromisoformat(text).replace(tzinfo=TZ)
 
     async def patrol(self, instruction, reply="なし"):
-        ds = llm.DeepSeek("dummy", self.store, llm.LLMConfig(), load_profile("oniya"))
+        ds = DeepSeek("dummy", self.store, LLMConfig(), load_profile("oniya"))
         self.addAsyncCleanup(ds.tools.close)
 
         async def create(messages, **kw):
@@ -150,7 +152,7 @@ class CloseTest(unittest.IsolatedAsyncioTestCase):
         for day in range(28, 28 + 70):  # 権利付最終日の前日から70日間、毎晩21:00に見回る
             when = (datetime(2027, 1, 1, 21) + timedelta(days=day - 1)).isoformat()
             self.at(when)
-            if line := tools.overdue_line(self.store, 1):
+            if line := overdue_line(self.store, 1):
                 asked.append((when[:10], line))
         line = "⚠️ 現渡しの報告がまだ: 〈たけし〉楽天グループ(4755) 100株"
         self.assertEqual(asked, [("2027-01-29", line), ("2027-02-01", line)])
@@ -163,11 +165,11 @@ class CloseTest(unittest.IsolatedAsyncioTestCase):
         for status in ("closed", "cancelled", "planned"):
             self.held_cross(status=status)
         self.at("2027-02-01T21:00")
-        self.assertEqual(tools.overdue_line(self.store, 1), "")
+        self.assertEqual(overdue_line(self.store, 1), "")
         self.held_cross()
         self.assertIsNone(await self.patrol("今日の相場を3行で投稿する"))
         self.at("2027-01-29T15:59")  # まだ現渡しを出せない時刻
-        self.assertEqual(tools.overdue_line(self.store, 1), "")
+        self.assertEqual(overdue_line(self.store, 1), "")
 
     def test_old_database_gets_the_new_columns(self):
         path = TMP / "old-crosses.db"

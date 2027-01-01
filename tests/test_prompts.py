@@ -10,13 +10,11 @@ import re
 import unittest
 from pathlib import Path
 
-from tests.support import TMP  # noqa: F401（DATA_DIR を一時フォルダに向けるため、先に読み込む）
-
-import skills
-from prompts import PROFILES_DIR, PROMPTS_DIR, render
+from oniya_bot.ai import skills
+from oniya_bot.ai.prompts import PROFILES_DIR, PROMPTS_DIR, render
 
 ROOT = PROMPTS_DIR.parent
-VARIABLES = {"name", "model", "max_chars", "channel", "instruction", "part", "limit"}  # llm.py が渡す変数
+VARIABLES = {"name", "model", "max_chars", "channel", "instruction", "part", "limit"}  # ai/ のコードが渡す変数
 # 毎回のシステムの指示に入るもの（llm.DeepSeek.system_prompt）。いつも入れるスキル（always）の本文も足す
 SYSTEM_FILES = [PROMPTS_DIR / "RULES.md", PROMPTS_DIR / "TOOLS.md", PROMPTS_DIR / "LIMITS.md", *sorted(PROFILES_DIR.glob("*/SOUL.md")),
                 *sorted(PROFILES_DIR.glob("*/examples/*.md"))]

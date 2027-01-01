@@ -4,9 +4,7 @@ import os
 import time
 import unittest
 
-from tests.support import TMP  # noqa: F401（DATA_DIR を一時フォルダに向けるため、先に読み込む）
-
-import skills
+from oniya_bot.ai import skills
 
 
 class Precedence(unittest.TestCase):

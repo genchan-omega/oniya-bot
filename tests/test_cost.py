@@ -1,16 +1,22 @@
 """API の中身のない応答への備えと、キャッシュ（割引）を崩さない送り方。DeepSeek は呼ばない。"""
 
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.support import msg, new_store
+from openai import OpenAIError
 
-import api
-import llm
-import main
-import tools
-from prompts import load_profile
+from oniya_bot.ai import api
+from oniya_bot.ai.llm import DeepSeek, LLMConfig
+from oniya_bot.ai.planning import Plan
+from oniya_bot.ai.prompts import load_profile
+from oniya_bot.discord_app import reports
+from oniya_bot.discord_app.client import OniyaBot
+from oniya_bot.discord_app.conversation import ChannelState
+from oniya_bot.discord_app.text import describe_api_error
+from oniya_bot.tools.context import ToolContext
+from tests.support import msg, new_store
 from tests.test_tasks import calls, says
 
 
@@ -36,18 +42,18 @@ class EmptyResponse(unittest.IsolatedAsyncioTestCase):
 
     async def test_gives_up_as_an_api_error(self):
         c = client(None, None, GOOD)
-        with self.assertLogs("oniya-bot.api", "WARNING"), self.assertRaises(main.OpenAIError) as caught:
+        with self.assertLogs("oniya-bot.api", "WARNING"), self.assertRaises(OpenAIError) as caught:
             await api.complete(c, waits=(0,), model="m")
         self.assertEqual(c.left, [GOOD])
-        self.assertIn("中身のない応答", main.describe_api_error(caught.exception))
+        self.assertIn("中身のない応答", describe_api_error(caught.exception))
 
 
 class KeepsCache(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = new_store(f"cost-{self._testMethodName}.db")
-        self.ds = llm.DeepSeek("dummy", self.store, llm.LLMConfig(max_tool_rounds=2), load_profile("oniya"))
+        self.ds = DeepSeek("dummy", self.store, LLMConfig(max_tool_rounds=2), load_profile("oniya"))
         self.addAsyncCleanup(self.ds.tools.close)
-        self.ctx = tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし")
+        self.ctx = ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし")
         self.sent = []
 
     def script(self, *choices):
@@ -64,27 +70,27 @@ class KeepsCache(unittest.IsolatedAsyncioTestCase):
 
     async def test_last_answer_keeps_the_tool_list(self):
         self.script(calls("list_events"), calls("list_events"), says("分かったぞ"))
-        text = await self.ds.answer([msg("調べて")], self.ctx, plan=llm.Plan(True))
+        text = await self.ds.answer([msg("調べて")], self.ctx, plan=Plan(True))
         self.assertEqual(text, "分かったぞ")
         self.assertTrue(all(kw["tools"] for kw in self.sent))
 
     async def test_drops_the_tool_list_only_if_it_still_calls(self):
         self.script(calls("list_events"), calls("list_events"), calls("list_events"), says("分かったぞ"))
-        text = await self.ds.answer([msg("調べて")], self.ctx, plan=llm.Plan(True))
+        text = await self.ds.answer([msg("調べて")], self.ctx, plan=Plan(True))
         self.assertEqual(text, "分かったぞ")
         self.assertEqual([bool(kw["tools"]) for kw in self.sent], [True, True, True, False])
 
     async def test_thinking_stays_on_until_the_conversation_ends(self):
         bot = SimpleNamespace(deepseek=self.ds, store=self.store)
-        state = main.ChannelState(1)
+        state = ChannelState(1)
 
         async def turn(think):
             self.script(says("おう"))
-            await main.OniyaBot.generate(bot, state, [msg("どう思う")], self.ctx, llm.Plan(think))
+            await OniyaBot.generate(bot, state, [msg("どう思う")], self.ctx, Plan(think))
             return self.sent[-1]["think"]
 
         self.assertEqual([await turn(t) for t in (False, True, False)], [False, True, True])
-        await main.OniyaBot.end_conversation(bot, state, 1)
+        await OniyaBot.end_conversation(bot, state, 1)
         self.assertFalse(await turn(False))
 
 
@@ -113,11 +119,11 @@ class ReportNotRead(unittest.IsolatedAsyncioTestCase):
             deepseek=SimpleNamespace(extract_benefits=benefits, extract_cross_events=crosses),
         )
         message = SimpleNamespace(
-            guild=SimpleNamespace(id=1), id=5, created_at=main.datetime(2026, 12, 29), add_reaction=react,
+            guild=SimpleNamespace(id=1), id=5, created_at=datetime(2026, 12, 29), add_reaction=react,
             author=SimpleNamespace(display_name="たけし", id=7), channel=SimpleNamespace(id=1),
         )
-        with mock.patch.object(main, "message_text", return_value="クロス建てた"), self.assertLogs("oniya-bot", "ERROR"):
-            await main.OniyaBot.ingest_benefit_report(bot, message)
+        with mock.patch.object(reports, "message_text", return_value="クロス建てた"), self.assertLogs("oniya-bot", "ERROR"):
+            await OniyaBot.ingest_benefit_report(bot, message)
         self.assertEqual((applied, marks), ([[]], ["⚠️"]))
 
 

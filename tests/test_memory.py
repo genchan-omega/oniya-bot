@@ -4,17 +4,18 @@ import asyncio
 import json
 import unittest
 
+from oniya_bot.ai.llm import DeepSeek, LLMConfig
+from oniya_bot.ai.prompts import PROMPTS_DIR, Profile, load
+from oniya_bot.discord_app.mentions import NO_MENTIONS, TASK_MENTIONS
+from oniya_bot.tools.context import ToolContext
+from oniya_bot.tools.runner import ToolRunner
 from tests.support import new_store
-
-import llm
-import tools
-from prompts import Profile
 
 DAY = 86400
 
 
 def make_llm(store, answer):
-    d = llm.DeepSeek("test-key", store, llm.LLMConfig(model="m"), Profile("oniya", "おにや"))
+    d = DeepSeek("test-key", store, LLMConfig(model="m"), Profile("oniya", "おにや"))
 
     async def plain(system, user, **kw):
         d.seen = user
@@ -28,8 +29,8 @@ class Replace(unittest.TestCase):
     def setUp(self):
         self.store = new_store("memory_replace.db")
         self.store.db.execute("DELETE FROM memories")
-        self.runner = tools.ToolRunner("", self.store)
-        self.ctx = tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし")
+        self.runner = ToolRunner("", self.store)
+        self.ctx = ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし")
 
     def remember(self, **a):
         return json.loads(asyncio.run(self.runner.run("remember", json.dumps(a), self.ctx)))
@@ -66,7 +67,7 @@ class Tidy(unittest.TestCase):
         self.assertEqual(self.contents(), ["定例リマインダーは@everyone付きで出す", "毎週金曜は配信日"])
         merged = [m for m in self.store.list_memories(1, "fact", 10) if m["content"] == "毎週金曜は配信日"][0]
         self.assertEqual(merged["created_at"], 1_797_000_060)  # まとめた記憶は、元の新しい方の日付を引き継ぐ
-        self.assertIn("保存した日時", llm.load(llm.PROMPTS_DIR / "MEMORY_TIDY.md"))
+        self.assertIn("保存した日時", load(PROMPTS_DIR / "MEMORY_TIDY.md"))
         self.assertRegex(d.seen, r"\[\d+\] \d{4}-\d{2}-\d{2} \d{2}:\d{2} ")  # 日付つきで渡す
 
     def test_rejects_unsafe_plans(self):
@@ -86,7 +87,7 @@ class Tidy(unittest.TestCase):
 
     def test_prompt_shows_dates(self):
         d = make_llm(self.store, {})
-        text = d.server_prompt(tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし"))
+        text = d.server_prompt(ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし"))
         self.assertIn("新しい方に従う", text)
         self.assertRegex(text, rf"\[{self.b}\] \d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}} 定例リマインダーは@everyone付きで出す")
 
@@ -97,11 +98,10 @@ class Tidy(unittest.TestCase):
 
 class Mentions(unittest.TestCase):
     def test_replies_never_mention(self):
-        import main
 
-        self.assertFalse(main.NO_MENTIONS.everyone or main.NO_MENTIONS.roles or main.NO_MENTIONS.users)
-        self.assertFalse(main.TASK_MENTIONS.everyone or main.TASK_MENTIONS.roles)
-        self.assertTrue(main.TASK_MENTIONS.users)
+        self.assertFalse(NO_MENTIONS.everyone or NO_MENTIONS.roles or NO_MENTIONS.users)
+        self.assertFalse(TASK_MENTIONS.everyone or TASK_MENTIONS.roles)
+        self.assertTrue(TASK_MENTIONS.users)
 
 
 if __name__ == "__main__":

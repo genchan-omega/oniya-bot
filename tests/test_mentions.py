@@ -6,11 +6,12 @@ import unittest
 from datetime import timedelta
 from types import SimpleNamespace
 
+from oniya_bot.discord_app import mentions
+from oniya_bot.discord_app.client import OniyaBot
+from oniya_bot.discord_app.mentions import TASK_MENTIONS
+from oniya_bot.tools.context import ToolContext
+from oniya_bot.tools.runner import ToolRunner
 from tests.support import new_store
-
-import main
-import mentions
-import tools
 
 
 class Quote(unittest.TestCase):
@@ -37,8 +38,8 @@ class Reminders(unittest.TestCase):
 
     def setUp(self):
         self.store = new_store("mentions.db")
-        self.runner = tools.ToolRunner("", self.store)
-        self.ctx = tools.ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし")
+        self.runner = ToolRunner("", self.store)
+        self.ctx = ToolContext(guild_id=1, channel_id=1, user_id=7, user_name="たけし")
 
     def call(self, name, **a):
         out = json.loads(asyncio.run(self.runner.run(name, json.dumps(a), self.ctx)))
@@ -67,11 +68,11 @@ class Sending(unittest.TestCase):
             sent.append((text, kw))
 
         bot = SimpleNamespace(get_channel=lambda cid: SimpleNamespace(send=send))
-        asyncio.run(main.OniyaBot.send_to(bot, 1, "⏰ リマインダー: @everyone 現渡し忘れるな"))
+        asyncio.run(OniyaBot.send_to(bot, 1, "⏰ リマインダー: @everyone 現渡し忘れるな"))
         self.assertEqual(sent, [("⏰ リマインダー: @everyone 現渡し忘れるな", {})])  # 既定（通知を許す）で、文も変えない
         sent.clear()
-        asyncio.run(main.OniyaBot.send_to(bot, 1, "結果", allowed=main.TASK_MENTIONS))
-        self.assertIs(sent[0][1]["allowed_mentions"], main.TASK_MENTIONS)
+        asyncio.run(OniyaBot.send_to(bot, 1, "結果", allowed=TASK_MENTIONS))
+        self.assertIs(sent[0][1]["allowed_mentions"], TASK_MENTIONS)
 
 
 if __name__ == "__main__":

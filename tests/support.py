@@ -1,16 +1,12 @@
-"""テストの共通の準備。main.py などを読み込む前に、データの置き場所を一時フォルダに向ける。"""
+"""テストの共通の準備。データの置き場所は tests/__init__.py が決める。"""
 
 from __future__ import annotations
 
-import os
-import tempfile
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
-TMP = Path(tempfile.mkdtemp(prefix="oniya-test-"))
-os.environ["DATA_DIR"] = str(TMP)  # 本物の data/ を触らないように、他のモジュールより先に決める
-
-from store import LoggedMessage, Store  # noqa: E402
+from oniya_bot.storage.models import LoggedMessage
+from oniya_bot.storage.store import Store
+from tests import TMP
 
 TZ = ZoneInfo("Asia/Tokyo")
 _next_id = [1000]

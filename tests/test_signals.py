@@ -1,8 +1,8 @@
-"""signals.py の手がかりが、書いてある例どおりに当たる・当たらないか。"""
+"""ai/signals.py の手がかりが、書いてある例どおりに当たる・当たらないか。"""
 
 import unittest
 
-import signals
+from oniya_bot.ai import signals
 
 
 class SignalExamples(unittest.TestCase):
