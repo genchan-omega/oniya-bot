@@ -124,10 +124,11 @@ DeepSeek API を使って返事をする Discord bot。
 | `evals/` | DeepSeek を実際に呼んで、返事の動きを確かめる評価。下の「直し方とテスト」 |
 | `AGENTS.md`（`CLAUDE.md`） | このリポジトリを直す AI（Claude Code・Codex）への決まり |
 | `prompts/ANALYZE_MAP.md`, `prompts/ANALYZE_REDUCE.md` | `analyze_channel` で、区切った発言を読ませる指示と、結果をまとめる指示 |
-| `web.py` | ダッシュボード（下の「ダッシュボード」）。ページの中身と認証 |
+| `web.py` | ダッシュボード（下の「ダッシュボード」）。ページの中身と認証、手元から記録を直す入口（`/edit`） |
 | `webui.py` | ダッシュボードの見た目（レイアウト、CSS、アイコン、Markdown の簡易表示） |
 | `applog.py` | ダッシュボード用に、bot のログを DB にも残す |
 | `peek.py` | 手元のターミナルからダッシュボードを読むコマンド（bot は使わない）。下の「手元からログを読む」 |
+| `edit.py` | 手元のターミナルからクロスとリマインダーを直すコマンド（bot は使わない）。下の「手元から記録を直す」 |
 | `updater.py` | `/update` の中身（git で最新にして uv sync し、読み込めるか確かめる。失敗したら元に戻す） |
 | `deploy/oniya-bot.service` | ラズパイで常に動かすための systemd ユニットのひな形 |
 | `deploy/install_pi.sh` | ラズパイへの導入（uv、依存関係、.env、systemd ユニット） |
@@ -357,7 +358,7 @@ journalctl -u oniya-bot -f       # ログを見る
 
 ## ダッシュボード
 
-bot の様子を Web で見る（読み取り専用）。スマホでは下にタブが出て、ページが横にずれないようにしてある。bot と同じプロセスで動き、`DASHBOARD_PORT` を設定すると `127.0.0.1:<port>` で待ち受ける。
+bot の様子を Web で見る（ページは読み取り専用。記録を変えられるのは下の「手元から記録を直す」だけ）。スマホでは下にタブが出て、ページが横にずれないようにしてある。bot と同じプロセスで動き、`DASHBOARD_PORT` を設定すると `127.0.0.1:<port>` で待ち受ける。
 
 | ページ | 内容 |
 | --- | --- |
@@ -401,6 +402,30 @@ bot の様子を Web で見る（読み取り専用）。スマホでは下に�
 4. `uv run python peek.py` で概要が出れば完了。HTTP 401 なら鍵の間違いか期限切れ、403 なら鍵は正しいがポリシーがアプリに付いていない。
 
 このトークンがあれば、ダッシュボードの全てのページを読める。もう使わないとき・漏れたかもしれないときは、Service Tokens の画面で消す。
+
+### 手元から記録を直す（`edit.py`）
+
+手元の PC から（Claude Code などに頼んで）、クロスとリマインダーの一覧・追加・変更・取り消しができる。ほかのデータ（記憶・人物ノート・優待など）と DM の記録は対象外。
+
+- 読み取り用とは別の、専用のサービストークンだけが使える。bot は、Access の JWT に入っている Client ID（`common_name`）を `DASHBOARD_EDIT_CLIENT_ID` と比べる。読み取り用のトークン、ブラウザのログイン、`DASHBOARD_INSECURE=true` では変えられず、未設定なら誰も変えられない。
+- 中で動くのは会話のときと同じ関数なので、日付と曜日の確認、権利日の計算も同じように効く。項目名・値の書き間違いは断る。
+- リマインドは、頼まれていないものが増えない方に倒す（`add_cross` は入れない、`update_cross` はもともと入っていたときだけ入れ直す、`create_reminder` は `--as` で名前を言ったときだけその人にメンションする）。
+- 変えた内容と変える前の内容は、ログに「手元からの変更」として残る（`APP_LOG_DAYS` 日分）。Discord には何も投稿しない。
+
+設定:
+
+1. 「手元からログを読む」の1と同じ画面で、サービストークンをもう1つ作る（名前は `oniya-edit` など）。
+2. 同じアプリの Service Auth のポリシー（`oniya-peek`）を開き、Include の Service Token に `oniya-edit` を足して保存する。
+3. **ラズパイの `.env`** に Client ID だけを書き、`/update restart:True` で起動し直す。Secret は書かない。
+   ```
+   DASHBOARD_EDIT_CLIENT_ID=<oniya-edit の Client ID>
+   ```
+4. **手元の PC の `.env`** に両方を書く。
+   ```
+   DASHBOARD_EDIT_CLIENT_ID=<oniya-edit の Client ID>
+   DASHBOARD_EDIT_CLIENT_SECRET=<oniya-edit の Client Secret>
+   ```
+5. `uv run python edit.py list_crosses` で一覧が出れば完了。使い方は `edit.py` の先頭。
 
 ## データの保存先
 
